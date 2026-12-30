@@ -63,18 +63,43 @@ pub fn plan_themed(doc: &Document, l: &Layout, scroll: [f32; 2], viewport: [f32;
     p
 }
 
-/// What, if it changes while scrolling, needs the view rebuilt: the visible pages, the
-/// current page, and which half-tile cell the view's corner is in.
+// Sum of the first and past-the-last visible tile indices along one page axis.
+// At fractional scales, division can round an exact boundary to either side.
+// Compare the nearest boundary in view points in the same order as `meets`.
+fn tile_edges(start: f32, end: f32, lo: f32, hi: f32, tile: f32) -> i32 {
+    let nearest = |p: f32| ((p - lo) / tile).round() as u16;
+    let end = end.min(hi);
+    let b = nearest(end);
+    let past = i32::from(b) + i32::from(lo + f32::from(b) * tile < end);
+    if start >= hi {
+        // Both edges are past the last tile, even if it was a partial one.
+        return past * 2;
+    }
+    let a = nearest(start);
+    let first = i32::from(a) - i32::from(a > 0 && lo + f32::from(a - 1) * tile + tile > start);
+    first + past
+}
+
+/// What, if it changes while scrolling, needs the view rebuilt.
 pub fn vis_key(v: &View, viewport: [f32; 2], scale: f32) -> VisKey {
     let l = &v.layout;
     let vis = l.range(v.scroll[1], v.scroll[1] + viewport[1]);
-    let cell = TILE as f32 / scale.max(0.1) * 0.5;
-    VisKey {
-        first: vis.start,
-        last: vis.end,
-        current: v.current_page(viewport),
-        cell: if l.arrange.grid() || resident(l, scale) { (0, 0) } else { ((v.scroll[0] / cell).floor() as i32, (v.scroll[1] / cell).floor() as i32) },
+    let mut cell = (0, 0);
+    if !l.arrange.grid() && !resident(l, scale) {
+        let [x, y] = v.scroll;
+        let tile = TILE as f32 / scale.max(0.1);
+        let half = tile * 0.5;
+        cell = ((x / half).floor() as i32, (y / half).floor() as i32);
+        // Keep half-tile read-ahead, but upload a tile as soon as any edge
+        // exposes it. For a fixed page range all indices on an axis move in
+        // the same direction, so adding them can't hide a crossing.
+        for i in vis.clone() {
+            let r = l.page_rect(i);
+            cell.0 = cell.0.wrapping_add(tile_edges(x, x + viewport[0], r.x0, r.x1, tile));
+            cell.1 = cell.1.wrapping_add(tile_edges(y, y + viewport[1], r.y0, r.y1, tile));
+        }
     }
+    VisKey { first: vis.start, last: vis.end, current: v.current_page(viewport), cell }
 }
 
 /// Optional trace hook invoked when a tile is uploaded in [`show_landed`].

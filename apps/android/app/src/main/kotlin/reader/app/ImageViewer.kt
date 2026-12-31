@@ -84,6 +84,8 @@ import java.io.File
 import java.util.Locale
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -363,11 +365,13 @@ private fun picture(doc: Document, f: Figure, w: Int, h: Int, cancel: Cancel): B
 
 /** Figure [f]'s region drawn from its page at [scale] pixels a point. */
 private fun region(doc: Document, f: Figure, scale: Float, cancel: Cancel): Bitmap? {
-    val pw = max(1, (f.width * scale).roundToInt())
-    val ph = max(1, (f.height * scale).roundToInt())
+    val x = floor(f.x0 * scale).toInt().coerceAtLeast(0)
+    val y = floor(f.y0 * scale).toInt().coerceAtLeast(0)
+    val pw = max(1, ceil(f.x1 * scale).toInt() - x)
+    val ph = max(1, ceil(f.y1 * scale).toInt() - y)
     val bmp = runCatching { createBitmap(pw, ph) }.getOrNull() ?: return null
     bmp.eraseColor(android.graphics.Color.WHITE)
-    val ok = runCatching { doc.renderInto(f.page, scale, (f.x0 * scale).toInt(), (f.y0 * scale).toInt(), pw, ph, bmp, cancel) }.getOrDefault(-1) == 0
+    val ok = runCatching { doc.renderInto(f.page, scale, x, y, pw, ph, bmp, cancel) }.getOrDefault(-1) == 0
     return if (ok) bmp else null.also { bmp.recycle() }
 }
 

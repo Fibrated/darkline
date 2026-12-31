@@ -45,6 +45,8 @@ import androidx.recyclerview.widget.RecyclerView
 import java.text.Normalizer
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -578,10 +580,10 @@ class FlowView(context: Context, private val host: Host) : FrameLayout(context) 
         if (regions.get(key) != null || rendering.containsKey(key)) return
         // At most 2,048 pixels tall: a tall region is drawn a little softer, not a huge image.
         val scale = min(w / max(r.width, 1f), 2048f / max(r.height, 1f))
-        val x = (r.x0 * scale).toInt()
-        val y = (r.y0 * scale).toInt()
-        val pw = max(1, (r.width * scale).roundToInt())
-        val ph = max(1, (r.height * scale).roundToInt())
+        val x = floor(r.x0 * scale).toInt().coerceAtLeast(0)
+        val y = floor(r.y0 * scale).toInt().coerceAtLeast(0)
+        val pw = max(1, ceil(r.x1 * scale).toInt() - x)
+        val ph = max(1, ceil(r.y1 * scale).toInt() - y)
         val cancel = Cancel()
         rendering[key] = cancel
         drawing.later {

@@ -536,7 +536,7 @@ fn da_font<'a>(da: &Da, dr: Option<Dict<'a>>, context: &mut Context<'a>) -> (Opt
 // before any of it was drawn (one line of 40000 words: still going after 10 s; now 22 ms).
 fn wrap(text: &str, width: f32, m: &Measure<'_>) -> Vec<String> {
     let mut lines = Vec::new();
-    for para in text.split(['\r', '\n']) {
+    for para in text.replace("\r\n", "\n").split(['\r', '\n']) {
         let mut line = String::new();
         let mut advances = 0.0;
         for word in para.split(' ') {

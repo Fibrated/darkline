@@ -1124,3 +1124,60 @@ fn has_form_widgets_and_flattenable_annotations_match_counts() {
         assert_eq!(has_flattenable_annotations(&d), want_a, "{name}: annot");
     }
 }
+
+#[test]
+fn inspector_form_inherits_parent_attributes_across_kids_and_cycles() {
+    let bytes = pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 7 0 R 9 0 R 11 0 R] >> >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>",
+        "<< /Type /Page /Parent 2 0 R /Annots [6 0 R 8 0 R 10 0 R 12 0 R 13 0 R] >>",
+        // 4 -> 5 -> 6, 13: 3-level text hierarchy inheriting /V, /DV, /TU, /Q, /MaxLen, /DA, /AA;
+        // 13 overrides /V with null so it must not inherit /V from 4.
+        "<< /FT /Tx /T (gp) /V (inherited value) /DV (inherited default) /TU (Group tooltip) /Q 1 /MaxLen 42 /DA (/Helv 11 Tf 0 g) /AA << /K << /S /JavaScript /JS (1) >> >> /Kids [5 0 R] >>",
+        "<< /T (mid) /Parent 4 0 R /Kids [6 0 R 13 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /T (leaf) /Parent 5 0 R /Rect [10 10 90 30] >>",
+        // 7 -> 8: choice hierarchy inheriting /Opt, /I, /TI.
+        "<< /FT /Ch /T (choice) /Opt [[(e0) (Alpha)] [(e1) (Beta)]] /I [1] /TI 1 /Kids [8 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /T (pick) /Parent 7 0 R /Rect [10 40 90 60] >>",
+        // 9 -> 10: child omits /Parent but still inherits /V via /Kids walk.
+        "<< /FT /Tx /T (nopar) /V (via kids) /Kids [10 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /T (child) /Rect [10 70 90 90] >>",
+        // 11 <-> 12: cyclic /Parent must terminate cleanly without repeating names.
+        "<< /FT /Tx /T (cyc_a) /Parent 12 0 R /Kids [12 0 R] >>",
+        "<< /Type /Annot /Subtype /Widget /T (cyc_b) /Parent 11 0 R /Rect [10 100 90 120] >>",
+        "<< /Type /Annot /Subtype /Widget /T (cleared) /V null /Parent 5 0 R /Rect [10 130 90 150] >>",
+    ]);
+    let ins = Inspector::open(Arc::new(Bytes::Owned(bytes.clone())), None).unwrap();
+    let form = ins.form();
+    let by_name: std::collections::HashMap<_, _> = form.fields.iter().map(|f| (f.name.as_str(), f)).collect();
+
+    let leaf = by_name["gp.mid.leaf"];
+    assert_eq!(leaf.value.as_ref().and_then(|v| v.as_str()), Some("inherited value"));
+    assert_eq!(leaf.default.as_ref().and_then(|v| v.as_str()), Some("inherited default"));
+    assert_eq!(leaf.label.as_deref(), Some("Group tooltip"));
+    assert_eq!(leaf.align, Some(1));
+    assert_eq!(leaf.max_len, Some(42));
+    assert_eq!(leaf.default_appearance.as_deref(), Some("/Helv 11 Tf 0 g"));
+    assert_eq!(leaf.actions, vec!["K".to_string()]);
+    assert_eq!(by_name["gp.mid.cleared"].value, None);
+    assert_eq!(by_name["gp.mid.cleared"].default.as_ref().and_then(|v| v.as_str()), Some("inherited default"));
+
+    let pick = by_name["choice.pick"];
+    assert_eq!(pick.options, vec!["Alpha".to_string(), "Beta".to_string()]);
+    assert_eq!(pick.selected, vec![1]);
+    assert_eq!(pick.top_index, Some(1));
+
+    let nopar = by_name["nopar.child"];
+    assert_eq!(nopar.value.as_ref().and_then(|v| v.as_str()), Some("via kids"));
+
+    // Parity with edit::forms::fields on the inherited text value.
+    let ed = open(&bytes);
+    let ed_fields = forms::fields(&ed);
+    let ed_leaf = ed_fields.iter().find(|f| f.name == "gp.mid.leaf").unwrap();
+    assert_eq!(ed_leaf.value, Value::Text("inherited value".into()));
+
+    // Cyclic /Parent terminates cleanly in annotations() / field_name() without repeating names.
+    let annots = ins.annotations(0).unwrap();
+    let cyc_annot = annots.iter().find(|a| a.field.as_deref().is_some_and(|n| n.contains("cyc_b"))).unwrap();
+    assert_eq!(cyc_annot.field.as_deref(), Some("cyc_a.cyc_b"));
+}

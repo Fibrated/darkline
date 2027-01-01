@@ -1142,6 +1142,68 @@ fn hundred_page_shared_resources_redaction_is_fast() {
     assert!(ms < 30_000.0, "100-page shared-resource redaction took {ms:.1} ms");
 }
 
+/// Redacting two areas across duplicate `/Kids` entries targeting the same page object merges both
+/// areas into one rewrite so the second pass cannot overwrite the first pass's text or image cut.
+fn duplicate_kids_redacts_all_areas_without_overwriting() {
+    let red_img = [255u8, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0];
+    let bytes = build(
+        &[
+            obj("<< /Type /Catalog /Pages 2 0 R >>"),
+            obj("<< /Type /Pages /Kids [3 0 R 3 0 R] /Count 2 >>"),
+            obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /XObject << /Im1 6 0 R >> >> >>"),
+            stream("", b"q 60 0 0 160 20 20 cm /Im1 Do Q BT /F1 20 Tf 100 150 Td (SECRET_TOP) Tj 0 -100 Td (SECRET_BOT) Tj ET"),
+            obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+            stream("/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8", &red_img),
+        ],
+        "",
+    );
+    let ask = Ask {
+        terms: vec![],
+        remove_hidden: false,
+        ..Ask::new(vec![(0, vec![[0.0, 15.0, 200.0, 65.0]]), (1, vec![[0.0, 135.0, 200.0, 185.0]])])
+    };
+    let out = redact_save(&bytes, &ask).unwrap();
+    assert_eq!(leaks(&out, None), Vec::<String>::new(), "duplicate /Kids overwrote earlier text area");
+    let top_px = pixel(&out, None, 50, 40);
+    let bot_px = pixel(&out, None, 50, 160);
+    assert!(top_px != [255, 0, 0] && bot_px != [255, 0, 0], "duplicate /Kids overwrote image redaction: top={top_px:?} bot={bot_px:?}");
+}
+
+/// Direct `edit::redact::redact` calls roll back atomically on error, forbid incremental saves, and
+/// participate in undo/redo just like `Op::Redact`.
+fn direct_redact_is_transactional_and_records_rewrite_state() {
+    let two_page_bad = build(
+        &[
+            obj("<< /Type /Catalog /Pages 2 0 R >>"),
+            obj("<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 200] /Resources << /Font << /F1 5 0 R >> >> >>"),
+            obj("<< /Type /Page /Parent 2 0 R /Contents 6 0 R /Annots [8 0 R] >>"),
+            obj("<< /Type /Page /Parent 2 0 R /Contents 7 0 R >>"),
+            obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+            stream("", b"BT /F1 20 Tf 20 150 Td (SECRET) Tj ET"),
+            stream("/Filter /DCTDecode", b"not-a-jpeg"),
+            obj("<< /Type /Annot /Subtype /Text /Rect [20 140 80 180] /Contents (NOTE_KEEP) >>"),
+        ],
+        "",
+    );
+    let mut d = edit::open(Arc::new(Bytes::Owned(two_page_bad)), None, None).unwrap();
+    assert!(redact::redact(&mut d, &[(0, vec![[10.0, 15.0, 90.0, 70.0]]), (1, vec![[10.0, 15.0, 90.0, 70.0]])], &[], None, &[], false).is_err());
+    let after_err = d.to_bytes(&SaveOptions { mode: edit::SaveMode::Rewrite, ..Default::default() }).unwrap();
+    assert!(holds(&scan(&after_err, None), b"NOTE_KEEP"), "failed direct redact left page 1 mutated");
+
+    let simple = page_doc("", "", "", TEXT.as_bytes(), vec![], "");
+    let mut d = edit::open(Arc::new(Bytes::Owned(simple)), None, None).unwrap();
+    d.apply(Op::Rotate { pages: vec![0], degrees: 90, absolute: false }).unwrap();
+    redact::redact(&mut d, &[(0, vec![[0.0, 0.0, 200.0, 200.0]])], &[], None, &["SECRET".into()], false).unwrap();
+    assert!(d.to_bytes(&SaveOptions { mode: edit::SaveMode::Incremental, ..Default::default() }).is_err(), "direct redact must forbid incremental save");
+    d.undo().unwrap();
+    assert_eq!(d.get_dict(d.page(0).unwrap()).unwrap().get(b"Rotate").and_then(|v| v.as_f64()), Some(90.0), "undoing direct redact lost prior rotation");
+    let after_undo = d.to_bytes(&SaveOptions { mode: edit::SaveMode::Rewrite, ..Default::default() }).unwrap();
+    assert!(holds(&scan(&after_undo, None), b"SECRET"), "undoing direct redact did not restore SECRET");
+    d.redo().unwrap();
+    let after_redo = d.to_bytes(&SaveOptions::default()).unwrap();
+    assert_eq!(leaks(&after_redo, None), Vec::<String>::new(), "redoing direct redact did not remove SECRET");
+}
+
 #[test]
 fn redaction_leaves_nothing_in_any_channel() {
     let cases: &[(&str, fn())] = &[
@@ -1183,6 +1245,8 @@ fn redaction_leaves_nothing_in_any_channel() {
         ("an_inherited_pages_tiling_pattern_replaced_under_same_name_retires_old_cell", an_inherited_pages_tiling_pattern_replaced_under_same_name_retires_old_cell),
         ("cyclic_direct_type3_and_extgstate_resources_terminate", cyclic_direct_type3_and_extgstate_resources_terminate),
         ("hundred_page_shared_resources_redaction_is_fast", hundred_page_shared_resources_redaction_is_fast),
+        ("duplicate_kids_redacts_all_areas_without_overwriting", duplicate_kids_redacts_all_areas_without_overwriting),
+        ("direct_redact_is_transactional_and_records_rewrite_state", direct_redact_is_transactional_and_records_rewrite_state),
     ];
     for (name, case) in cases {
         eprintln!("case: {name}");

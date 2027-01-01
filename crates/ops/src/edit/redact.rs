@@ -2506,7 +2506,25 @@ fn action_hits(d: &EditDoc, o: &Obj, ids: &std::collections::HashSet<(u32, u16)>
 /// `terms` is the text removed (what was under the areas, or the searches' matches): form values
 /// and alternate texts holding it go too; outline titles, metadata and annotations' text holding it
 /// go when `remove_hidden`, and are listed in the report either way.
+///
+/// Runs atomically through [`EditDoc::apply_with`] so mid-run failures roll back, incremental
+/// saves are forbidden, and undo/redo match [`super::Op::Redact`].
 pub fn redact(d: &mut EditDoc, areas: &[(usize, Vec<[f64; 4]>)], images: &[RedactImage], fill: Option<[f64; 3]>, terms: &[String], remove_hidden: bool) -> Result<RedactReport> {
+    d.apply_with(|d| {
+        let report = redact_inner(d, areas, images, fill, terms, remove_hidden)?;
+        let op = super::Op::Redact {
+            areas: areas.to_vec(),
+            images: images.to_vec(),
+            fill,
+            terms: terms.to_vec(),
+            remove_hidden,
+        };
+        op.mark_removes_data(d);
+        Ok((op, report))
+    })
+}
+
+pub(crate) fn redact_inner(d: &mut EditDoc, areas: &[(usize, Vec<[f64; 4]>)], images: &[RedactImage], fill: Option<[f64; 3]>, terms: &[String], remove_hidden: bool) -> Result<RedactReport> {
     let mut report = RedactReport::default();
     // A term under three non-whitespace characters matches too much unrelated text to sweep the
     // document's other channels; it is named in the report rather than dropped without a trace,
@@ -2539,11 +2557,23 @@ pub fn redact(d: &mut EditDoc, areas: &[(usize, Vec<[f64; 4]>)], images: &[Redac
     let mut removed: std::collections::HashSet<Ref> = std::collections::HashSet::new();
     let mut lost: HashMap<Ref, Vec<i64>> = HashMap::new();
     let mut retired = Retired::new();
-    let by_page = group_areas(areas);
+    // Merge areas targeting the same page object (e.g. duplicate `/Kids` entries) so a second
+    // pass cannot overwrite the first pass's rewritten `/Contents` and `/Resources`.
+    let mut by_page: Vec<(usize, Ref, Vec<[f64; 4]>)> = Vec::new();
+    let mut by_pid: HashMap<Ref, usize> = HashMap::new();
+    for (p, rects) in group_areas(areas) {
+        let pid = d.page(p)?;
+        if let Some(&idx) = by_pid.get(&pid) {
+            by_page[idx].2.extend_from_slice(&rects);
+        } else {
+            by_pid.insert(pid, by_page.len());
+            by_page.push((p, pid, rects));
+        }
+    }
     let images_by_ref: HashMap<Ref, &RedactImage> = images.iter().map(|img| (img.image, img)).collect();
-    let mut handled_images: HashSet<(usize, Ref)> = HashSet::new();
-    for (p, rects) in &by_page {
-        let pid = d.page(*p)?;
+    let mut handled_images: HashSet<(Ref, Ref)> = HashSet::new();
+    for (p, pid, rects) in &by_page {
+        let pid = *pid;
         let g = PageGeom::of(d, pid);
         let user: Vec<[f64; 4]> = rects.iter().map(|r| g.user_rect(*r)).collect();
         let mut pd = d.get_dict(pid).ok_or_else(|| Error::new(ErrorKind::InvalidPdf, "page object missing"))?;
@@ -2588,7 +2618,7 @@ pub fn redact(d: &mut EditDoc, areas: &[(usize, Vec<[f64; 4]>)], images: &[Redac
         drop(cx);
         if complete {
             for r in rewritten_images {
-                handled_images.insert((*p, r));
+                handled_images.insert((pid, r));
             }
         }
         fill_rasters(d, *p, &patches, rects)?;
@@ -2678,11 +2708,12 @@ pub fn redact(d: &mut EditDoc, areas: &[(usize, Vec<[f64; 4]>)], images: &[Redac
     let mut fallback_order: Vec<Ref> = Vec::new();
     let mut fallback_by_ref: HashMap<Ref, (&RedactImage, Vec<PlacementAreas<'_>>)> = HashMap::new();
     for img in images {
-        if handled_images.contains(&(img.page, img.image)) {
+        let Ok(pid) = d.page(img.page) else { continue };
+        if handled_images.contains(&(pid, img.image)) {
             continue;
         }
-        let Some((_, page_rects)) = by_page.iter().find(|(p, _)| *p == img.page) else { continue };
-        let Ok(pid) = d.page(img.page) else { continue };
+        let Some(&idx) = by_pid.get(&pid) else { continue };
+        let page_rects = &by_page[idx].2;
         if !ref_reachable_from_page(d, pid, img.image) {
             continue;
         }

@@ -2780,7 +2780,6 @@ fn record_removed_inline(
     gone_parents: &mut HashSet<Ref>,
     inline_widgets: &mut Vec<Dict>,
     inline_movies: &mut Vec<String>,
-    inline_named_widgets: &mut usize,
 ) {
     if is_subtype(d, ad, b"Movie")
         && let Some(Obj::Str(t)) = ad.get(b"T").map(|o| d.resolve(o))
@@ -2792,7 +2791,6 @@ fn record_removed_inline(
     }
     if is_field_or_widget_dict(d, ad) {
         if ad.has(b"T") {
-            *inline_named_widgets += 1;
             inline_widgets.push(ad.clone());
         } else if let Some(par) = ad.get(b"Parent").and_then(|o| resolve_ref(d, o)) {
             gone_parents.insert(par);
@@ -3947,7 +3945,6 @@ pub(crate) fn redact_inner(d: &mut EditDoc, areas: &[(usize, Vec<[f64; 4]>)], im
     let mut gone_parents: std::collections::HashSet<Ref> = std::collections::HashSet::new();
     let mut removed_inline_widgets: Vec<Dict> = Vec::new();
     let mut removed_inline_movies: Vec<String> = Vec::new();
-    let mut inline_named_widgets: usize = 0;
     // Every annotation an area took, by object: a malformed file can list one on two pages, and
     // the same video must not survive on the other page.
     let mut removed: std::collections::HashSet<Ref> = std::collections::HashSet::new();
@@ -4063,7 +4060,6 @@ pub(crate) fn redact_inner(d: &mut EditDoc, areas: &[(usize, Vec<[f64; 4]>)], im
                             &mut gone_parents,
                             &mut removed_inline_widgets,
                             &mut removed_inline_movies,
-                            &mut inline_named_widgets,
                         );
                     }
                 } else {
@@ -4122,7 +4118,6 @@ pub(crate) fn redact_inner(d: &mut EditDoc, areas: &[(usize, Vec<[f64; 4]>)], im
                     &mut gone_parents,
                     &mut removed_inline_widgets,
                     &mut removed_inline_movies,
-                    &mut inline_named_widgets,
                 );
             }
             for &r in &removed {
@@ -4165,7 +4160,7 @@ pub(crate) fn redact_inner(d: &mut EditDoc, areas: &[(usize, Vec<[f64; 4]>)], im
             d.set(img_ref, Obj::Stream(Box::new(stream)));
         }
     }
-    scrub_form(d, &gone, &gone_parents, inline_named_widgets, &terms, &mut report);
+    scrub_form(d, &gone, &gone_parents, &removed_inline_widgets, &terms, &mut report);
     scrub_structure(d, &lost, &terms, &mut report);
     if remove_hidden {
         // Remove hidden media before blotting annotation text so `sweep_actions` sees the
@@ -4302,6 +4297,7 @@ fn scrub_inline_kid(
     inh_opt: Option<&OptList>,
     parent_cleared: bool,
     gone: &HashSet<Ref>,
+    drop_refs: &HashSet<Ref>,
     terms: &[String],
     stack: &mut Vec<FormStackEntry>,
     clear_ap_refs: &mut HashSet<Ref>,
@@ -4349,7 +4345,7 @@ fn scrub_inline_kid(
     let mut clear_self = if named { own_hit } else { parent_cleared || own_hit };
     let mut sub_took = false;
     if !kids.is_empty() {
-        let mut kept: Vec<Obj> = kids.iter().filter(|o| !resolve_ref(d, o).is_some_and(|r| gone.contains(&r))).cloned().collect();
+        let mut kept: Vec<Obj> = kids.iter().filter(|o| !resolve_ref(d, o).is_some_and(|r| drop_refs.contains(&r))).cloned().collect();
         let mut kids_changed = kept.len() != kids.len();
         for item in &mut kept {
             if let Some(kr) = resolve_ref(d, item) {
@@ -4365,6 +4361,7 @@ fn scrub_inline_kid(
                     opt.as_ref(),
                     clear_self,
                     gone,
+                    drop_refs,
                     terms,
                     stack,
                     clear_ap_refs,
@@ -4418,26 +4415,352 @@ fn scrub_inline_kid(
     (changed, took)
 }
 
+const HYBRID_ANNOT_KEYS: &[&[u8]] = &[
+    b"Type", b"Subtype", b"Rect", b"P", b"AP", b"AS", b"Contents", b"F", b"NM", b"M",
+    b"Border", b"BS", b"C", b"IC", b"CA", b"Popup", b"IRT", b"RT", b"Subj", b"RC",
+    b"OverlayText", b"MK", b"A", b"AA", b"StructParent", b"OC", b"QuadPoints", b"L",
+    b"LE", b"Vertices", b"InkList", b"Measure", b"ReaderMeasure",
+];
+
+fn nearest_key_holder(
+    d: &EditDoc,
+    start: Ref,
+    key: &[u8],
+    parent_map: &HashMap<Ref, Ref>,
+    cache: &mut HashMap<Ref, Option<Ref>>,
+) -> Option<Ref> {
+    let mut path = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cur = Some(start);
+    let mut found = None;
+    while let Some(r) = cur {
+        if let Some(&cached) = cache.get(&r) {
+            found = cached;
+            break;
+        }
+        if !seen.insert(r) || is_non_field_obj(d, r) {
+            break;
+        }
+        if d.key(r, key).is_some() {
+            found = Some(r);
+            path.push(r);
+            break;
+        }
+        path.push(r);
+        cur = d
+            .key(r, b"Parent")
+            .and_then(|o| resolve_ref(d, &o))
+            .or_else(|| parent_map.get(&r).copied());
+    }
+    for r in path {
+        cache.insert(r, found);
+    }
+    found
+}
+
+fn inherited_ft(d: &EditDoc, start: Ref, parent_map: &HashMap<Ref, Ref>) -> Option<Vec<u8>> {
+    let mut cur = Some(start);
+    let mut seen = HashSet::new();
+    while let Some(r) = cur {
+        if !seen.insert(r) || is_non_field_obj(d, r) {
+            break;
+        }
+        if let Some(ft) = d.key(r, b"FT").map(|o| d.resolve(&o))
+            && let Some(name) = ft.as_name()
+        {
+            return Some(name.to_vec());
+        }
+        cur = d
+            .key(r, b"Parent")
+            .and_then(|o| resolve_ref(d, &o))
+            .or_else(|| parent_map.get(&r).copied());
+    }
+    None
+}
+
+fn shared_value(d: &mut EditDoc, holder: Ref, key: &'static [u8], cache: &mut HashMap<(Ref, &'static [u8]), Obj>) -> Option<Obj> {
+    if let Some(cached) = cache.get(&(holder, key)) {
+        return Some(cached.clone());
+    }
+    let v = d.key(holder, key)?;
+    let shared = if matches!(v, Obj::Ref(_)) { v } else { Obj::Ref(d.add(v)) };
+    cache.insert((holder, key), shared.clone());
+    Some(shared)
+}
+
+fn owning_field(d: &EditDoc, start: Ref, parent_map: &HashMap<Ref, Ref>, cache: &mut HashMap<Ref, Ref>) -> Ref {
+    let mut path = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cur = start;
+    let owner = loop {
+        if let Some(&known) = cache.get(&cur) {
+            break known;
+        }
+        if !seen.insert(cur) {
+            break cur;
+        }
+        path.push(cur);
+        if d.key(cur, b"T").is_some() {
+            break cur;
+        }
+        let Some(par) = d
+            .key(cur, b"Parent")
+            .and_then(|o| resolve_ref(d, &o))
+            .or_else(|| parent_map.get(&cur).copied())
+        else {
+            break cur;
+        };
+        if is_non_field_obj(d, par) {
+            break cur;
+        }
+        cur = par;
+    };
+    for r in path {
+        cache.insert(r, owner);
+    }
+    owner
+}
+
+fn scan_inline_kids(
+    d: &EditDoc,
+    dict: &Dict,
+    enclosing_parent: Option<Ref>,
+    fstack: &mut Vec<Ref>,
+    parent_map: &mut HashMap<Ref, Ref>,
+    seen_arrs: &mut HashSet<Ref>,
+    depth: usize,
+) {
+    if depth >= 32 {
+        return;
+    }
+    let Some(kids_raw) = dict.get(b"Kids") else { return };
+    if let Some(kar) = resolve_ref(d, kids_raw)
+        && !seen_arrs.insert(kar)
+    {
+        return;
+    }
+    let Obj::Array(kids) = d.resolve(kids_raw) else { return };
+    for k in kids.iter().rev() {
+        if let Some(kr) = resolve_ref(d, k) {
+            if let Some(par) = enclosing_parent {
+                parent_map.entry(kr).or_insert(par);
+            }
+            fstack.push(kr);
+        } else if let Obj::Dict(sub) = k {
+            scan_inline_kids(d, sub, enclosing_parent, fstack, parent_map, seen_arrs, depth + 1);
+        }
+    }
+}
+
 /// Form fields whose widget an area took, or whose value holds the redacted text: their values go,
-/// with the appearances that draw them; the widgets taken leave the form and `/CO`. The XFA, which
-/// holds every value again, goes across all active catalogs.
+/// with the appearances that draw them; the widgets taken leave the form and `/CO` (or, for hybrid
+/// parent widgets with surviving descendants, remain as annotation-stripped field containers with
+/// inherited `/V` and `/DV` isolated per key). The XFA, which holds every value again, goes across
+/// all active catalogs.
 fn scrub_form(
     d: &mut EditDoc,
     gone: &std::collections::HashSet<Ref>,
     gone_parents: &std::collections::HashSet<Ref>,
-    inline_named_widgets: usize,
+    removed_inline_widgets: &[Dict],
     terms: &[String],
     report: &mut RedactReport,
 ) {
+    let catalogs = catalog_refs(d, true);
+    let has_removed_widgets = !gone.is_empty() || !gone_parents.is_empty() || !removed_inline_widgets.is_empty();
+
+    // Phase 1 (only when a widget was removed): discover surviving readers, parent links, and
+    // retained hybrid widget parents BEFORE mutating any field dictionary.
+    let mut retained_hybrids: HashSet<Ref> = HashSet::new();
+    let mut retained_order: Vec<Ref> = Vec::new();
+    let mut parent_map: HashMap<Ref, Ref> = HashMap::new();
+    let mut live_readers: Vec<Ref> = Vec::new();
+    let mut live_reader_set: HashSet<Ref> = HashSet::new();
+    let mut inline_live_parents: Vec<(Ref, bool, bool)> = Vec::new();
+    let mut parent_took: HashSet<Ref> = HashSet::new();
+    for &p in gone_parents {
+        mark_parent_chain(d, p, &mut parent_took);
+    }
+
+    if has_removed_widgets {
+        let whole = d.st.pages.is_none() && d.sources.len() <= 1;
+        let mut active_pages: HashSet<Ref> = HashSet::new();
+        let mut page_widget_set: HashSet<Ref> = HashSet::new();
+        let mut seen_holders: HashSet<Ref> = HashSet::new();
+        let mut checked_retained: HashSet<Ref> = HashSet::new();
+        let mark_retained_ancestors = |d: &EditDoc, start: Option<Ref>, pmap: &HashMap<Ref, Ref>, checked: &mut HashSet<Ref>, ret: &mut HashSet<Ref>, order: &mut Vec<Ref>| {
+            let mut cur = start;
+            while let Some(r) = cur {
+                if !checked.insert(r) || is_non_field_obj(d, r) {
+                    break;
+                }
+                if gone.contains(&r) && matches!(d.get(r), Some(Obj::Dict(_))) && ret.insert(r) {
+                    order.push(r);
+                }
+                cur = d
+                    .key(r, b"Parent")
+                    .and_then(|o| resolve_ref(d, &o))
+                    .or_else(|| pmap.get(&r).copied());
+            }
+        };
+
+        for i in 0..d.page_count() {
+            let Ok(pid) = d.page(i) else { continue };
+            if !active_pages.insert(pid) {
+                continue;
+            }
+            let (holder, list) = super::annots::annots_on(d, pid);
+            let hkey = holder.unwrap_or(pid);
+            if list.is_empty() || !seen_holders.insert(hkey) {
+                continue;
+            }
+            for item in &list {
+                if let Some(wr) = resolve_ref(d, item) {
+                    if gone.contains(&wr) || is_non_field_obj(d, wr) {
+                        continue;
+                    }
+                    let is_w = is_field_or_widget_ref(d, wr) || d.key(wr, b"Parent").is_some();
+                    if !is_w {
+                        continue;
+                    }
+                    if page_widget_set.insert(wr) && live_reader_set.insert(wr) {
+                        live_readers.push(wr);
+                    }
+                    let par = d.key(wr, b"Parent").and_then(|o| resolve_ref(d, &o));
+                    mark_retained_ancestors(d, par, &parent_map, &mut checked_retained, &mut retained_hybrids, &mut retained_order);
+                } else if let Obj::Dict(wd) = item
+                    && is_field_or_widget_dict(d, wd)
+                    && let Some(par) = wd.get(b"Parent").and_then(|o| resolve_ref(d, o))
+                    && !is_non_field_obj(d, par)
+                {
+                    mark_retained_ancestors(d, Some(par), &parent_map, &mut checked_retained, &mut retained_hybrids, &mut retained_order);
+                    inline_live_parents.push((par, wd.has(b"V"), wd.has(b"DV")));
+                }
+            }
+        }
+
+        // Record non-widget ancestors reached via `/Parent` from removed widgets so a `/Parent`-only
+        // container with no `/Kids` is not mistaken for a surviving widget-less calculated field.
+        let mut removed_ancestors: HashSet<Ref> = HashSet::new();
+        let mut mark_removed_ancestors = |d: &EditDoc, mut cur: Option<Ref>| {
+            while let Some(r) = cur {
+                if !removed_ancestors.insert(r) || is_non_field_obj(d, r) {
+                    break;
+                }
+                cur = d.key(r, b"Parent").and_then(|o| resolve_ref(d, &o));
+            }
+        };
+        for &r in gone {
+            mark_removed_ancestors(d, d.key(r, b"Parent").and_then(|o| resolve_ref(d, &o)));
+        }
+        for &p in gone_parents {
+            mark_removed_ancestors(d, Some(p));
+        }
+        for ad in removed_inline_widgets {
+            mark_removed_ancestors(d, ad.get(b"Parent").and_then(|o| resolve_ref(d, o)));
+        }
+
+        // Walk active catalogs' `/Fields` trees to pick up form-only surviving widgets/fields
+        // (even if absent from `/Annots`) and record `/Kids -> parent` links.
+        let mut fstack: Vec<Ref> = Vec::new();
+        let mut seen_af_scan: HashSet<Ref> = HashSet::new();
+        let mut seen_scan_arrs: HashSet<Ref> = HashSet::new();
+        for &cat_ref in &catalogs {
+            let Some(cat) = get_only_dict(d, cat_ref) else { continue };
+            let Some(af_obj) = cat.get(b"AcroForm") else { continue };
+            if let Some(ar) = resolve_ref(d, af_obj)
+                && !seen_af_scan.insert(ar)
+            {
+                continue;
+            }
+            if let Some(af) = resolve_only_dict(d, af_obj)
+                && let Some(Obj::Array(fields)) = af.get(b"Fields").map(|f| d.resolve(f))
+            {
+                for o in fields.into_iter().rev() {
+                    if let Some(r) = resolve_ref(d, &o) {
+                        fstack.push(r);
+                    } else if let Obj::Dict(fd) = o {
+                        scan_inline_kids(d, &fd, None, &mut fstack, &mut parent_map, &mut seen_scan_arrs, 0);
+                    }
+                }
+            }
+        }
+        let mut seen_scan: HashSet<Ref> = HashSet::new();
+        let mut active_form_nodes: Vec<Ref> = Vec::new();
+        while let Some(r) = fstack.pop() {
+            if !seen_scan.insert(r) || is_non_field_obj(d, r) {
+                continue;
+            }
+            let kids_raw = d.key(r, b"Kids");
+            let kids: Vec<Obj> = if let Some(kar) = kids_raw.as_ref().and_then(|k| resolve_ref(d, k)) {
+                if !seen_scan_arrs.insert(kar) {
+                    vec![]
+                } else {
+                    match kids_raw.map(|k| d.resolve(&k)) {
+                        Some(Obj::Array(k)) => k,
+                        _ => vec![],
+                    }
+                }
+            } else {
+                match kids_raw.map(|k| d.resolve(&k)) {
+                    Some(Obj::Array(k)) => k,
+                    _ => vec![],
+                }
+            };
+            let mut has_inline_kid = false;
+            for k in kids.iter().rev() {
+                if let Some(kr) = resolve_ref(d, k) {
+                    parent_map.entry(kr).or_insert(r);
+                    if gone.contains(&kr) && d.key(kr, b"T").is_none() {
+                        mark_parent_chain(d, r, &mut parent_took);
+                    }
+                    fstack.push(kr);
+                } else if let Obj::Dict(kd) = k {
+                    has_inline_kid = true;
+                    if gone.contains(&r) && matches!(d.get(r), Some(Obj::Dict(_))) && retained_hybrids.insert(r) {
+                        retained_order.push(r);
+                    }
+                    inline_live_parents.push((r, kd.has(b"V"), kd.has(b"DV")));
+                    scan_inline_kids(d, kd, Some(r), &mut fstack, &mut parent_map, &mut seen_scan_arrs, 0);
+                }
+            }
+            if gone.contains(&r) {
+                continue;
+            }
+            let is_active = whole
+                || page_widget_set.contains(&r)
+                || d.key(r, b"P").and_then(|o| resolve_ref(d, &o)).is_some_and(|p| active_pages.contains(&p));
+            if is_active {
+                active_form_nodes.push(r);
+                let is_terminal = page_widget_set.contains(&r)
+                    || d.key(r, b"Subtype").and_then(|o| d.resolve(&o).as_name().map(|n| n == b"Widget")) == Some(true)
+                    || d.key(r, b"Rect").is_some()
+                    || (kids.is_empty() && !has_inline_kid && !removed_ancestors.contains(&r));
+                if is_terminal && live_reader_set.insert(r) {
+                    live_readers.push(r);
+                }
+            }
+        }
+        // Reset memo set now that `parent_map` includes `/Kids` fallback links for nodes without `/Parent`.
+        checked_retained.clear();
+        for r in active_form_nodes {
+            let par = d
+                .key(r, b"Parent")
+                .and_then(|o| resolve_ref(d, &o))
+                .or_else(|| parent_map.get(&r).copied());
+            mark_retained_ancestors(d, par, &parent_map, &mut checked_retained, &mut retained_hybrids, &mut retained_order);
+        }
+    }
+
+    let drop_refs: HashSet<Ref> = gone.iter().copied().filter(|r| !retained_hybrids.contains(r)).collect();
     let keep = |d: &EditDoc, list: &[Obj]| -> Vec<Obj> {
-        list.iter().filter(|o| !resolve_ref(d, o).is_some_and(|r| gone.contains(&r))).cloned().collect()
+        list.iter().filter(|o| !resolve_ref(d, o).is_some_and(|r| drop_refs.contains(&r))).cloned().collect()
     };
     let mut stack: Vec<FormStackEntry> = Vec::new();
     let mut clear_ap_refs: HashSet<Ref> = HashSet::new();
     let mut seen_af: HashSet<Ref> = HashSet::new();
     let mut saw_form = false;
 
-    for cat_ref in catalog_refs(d, true) {
+    for &cat_ref in &catalogs {
         let Some(mut cat) = get_only_dict(d, cat_ref) else { continue };
         let Some(af_obj) = cat.get(b"AcroForm").cloned() else { continue };
         let af_ref = resolve_ref(d, &af_obj);
@@ -4454,7 +4777,7 @@ fn scrub_form(
             report.xfa_removed = true;
             af_changed = true;
         }
-        if !gone.is_empty() || !gone_parents.is_empty() || !terms.is_empty() {
+        if has_removed_widgets || !terms.is_empty() {
             if let Some(Obj::Array(co)) = af.get(b"CO").map(|c| d.resolve(c)) {
                 let kept_co = keep(d, &co);
                 if kept_co.len() != co.len() {
@@ -4483,6 +4806,7 @@ fn scrub_form(
                             None,
                             false,
                             gone,
+                            &drop_refs,
                             terms,
                             &mut stack,
                             &mut clear_ap_refs,
@@ -4513,23 +4837,19 @@ fn scrub_form(
     }
 
     if saw_form {
-        report.fields_cleared += inline_named_widgets;
+        report.fields_cleared += removed_inline_widgets.len();
     }
 
-    if gone.is_empty() && gone_parents.is_empty() && terms.is_empty() {
+    if !has_removed_widgets && terms.is_empty() {
         return;
     }
 
-    // A widget taken that is a field of its own (named): the field goes with it, value and all.
-    let mut parent_took: HashSet<Ref> = HashSet::new();
-    for &p in gone_parents {
-        mark_parent_chain(d, p, &mut parent_took);
-    }
-    let mut counted_gone_named: HashSet<Ref> = HashSet::new();
+    // Collect `parent_took` from removed unnamed widgets and count removed non-retained named widgets.
+    let mut counted_fields: HashSet<Ref> = HashSet::new();
     for &r in gone {
         if let Some(wd) = get_only_dict(d, r) {
             if wd.has(b"T") {
-                if saw_form && counted_gone_named.insert(r) {
+                if saw_form && !retained_hybrids.contains(&r) && counted_fields.insert(r) {
                     report.fields_cleared += 1;
                 }
             } else if let Some(par) = wd.get(b"Parent").and_then(|o| resolve_ref(d, o)) {
@@ -4538,8 +4858,129 @@ fn scrub_form(
         }
     }
 
-    let mut seen: HashSet<Ref> = HashSet::new();
+    // Phase 2 (when widgets were removed): isolate inherited `/V` and `/DV` independently before
+    // clearing redacted fields, using shared indirect values to prevent output bloat.
     let mut cleared_fields: HashSet<Ref> = HashSet::new();
+    let mut redacted_v_fields: HashSet<Ref> = HashSet::new();
+    let mut redacted_dv_fields: HashSet<Ref> = HashSet::new();
+    let mut shared_cache: HashMap<(Ref, &'static [u8]), Obj> = HashMap::new();
+    if has_removed_widgets {
+        let mut redacted_own: HashSet<Ref> = parent_took.clone();
+        redacted_own.extend(retained_hybrids.iter().copied());
+        let mut owner_cache: HashMap<Ref, Ref> = HashMap::new();
+
+        for key in [b"V".as_slice(), b"DV"] {
+            let mut nh_cache: HashMap<Ref, Option<Ref>> = HashMap::new();
+            let mut live_holders: HashSet<Ref> = HashSet::new();
+            let mut live_users_of: HashMap<Ref, Vec<Ref>> = HashMap::new();
+            for &w in &live_readers {
+                let owner = owning_field(d, w, &parent_map, &mut owner_cache);
+                if redacted_own.contains(&owner) {
+                    continue;
+                }
+                if let Some(h) = nearest_key_holder(d, w, key, &parent_map, &mut nh_cache) {
+                    live_holders.insert(h);
+                    if h != w && h != owner {
+                        live_users_of.entry(h).or_default().push(owner);
+                    }
+                }
+            }
+            for &(par, has_own_v, has_own_dv) in &inline_live_parents {
+                let has_own = if key == b"V" { has_own_v } else { has_own_dv };
+                if has_own {
+                    continue;
+                }
+                let owner = owning_field(d, par, &parent_map, &mut owner_cache);
+                if redacted_own.contains(&owner) {
+                    continue;
+                }
+                if let Some(h) = nearest_key_holder(d, par, key, &parent_map, &mut nh_cache) {
+                    live_holders.insert(h);
+                    if h != owner {
+                        live_users_of.entry(h).or_default().push(owner);
+                    }
+                }
+            }
+
+            let mut dead_holders: Vec<Ref> = Vec::new();
+            let mut dead_holder_set: HashSet<Ref> = HashSet::new();
+            let mut push_dead_seed = |d: &EditDoc, seed: Ref, nh_cache: &mut HashMap<Ref, Option<Ref>>| {
+                if let Some(h) = nearest_key_holder(d, seed, key, &parent_map, nh_cache)
+                    && dead_holder_set.insert(h)
+                {
+                    dead_holders.push(h);
+                }
+            };
+            let mut sorted_gone: Vec<Ref> = gone.iter().copied().collect();
+            sorted_gone.sort_by_key(|r| (r.src, r.num, r.gn));
+            for r in sorted_gone {
+                push_dead_seed(d, r, &mut nh_cache);
+            }
+            let mut sorted_gp: Vec<Ref> = gone_parents.iter().copied().collect();
+            for ad in removed_inline_widgets {
+                if !ad.has(key)
+                    && let Some(par) = ad.get(b"Parent").and_then(|o| resolve_ref(d, o))
+                {
+                    sorted_gp.push(par);
+                }
+            }
+            sorted_gp.sort_by_key(|r| (r.src, r.num, r.gn));
+            sorted_gp.dedup();
+            for par in sorted_gp {
+                push_dead_seed(d, par, &mut nh_cache);
+            }
+
+            // 2a. For redacted fields (retained hybrids + took parents) that will lose `key`,
+            //     preserve non-term inherited values for surviving unredacted descendants once.
+            let mut redacted_list: Vec<Ref> = redacted_own.iter().copied().collect();
+            redacted_list.sort_by_key(|r| (r.src, r.num, r.gn));
+            for h in redacted_list {
+                if key == b"V" {
+                    redacted_v_fields.insert(h);
+                } else {
+                    redacted_dv_fields.insert(h);
+                }
+                let Some(users) = live_users_of.get(&h) else { continue };
+                if d.key(h, key).is_some_and(|v| field_value_holds(d, Some(&v), terms)) {
+                    continue;
+                }
+                let Some(val) = shared_value(d, h, key, &mut shared_cache) else { continue };
+                for &u in users {
+                    if let Some(mut ud) = get_only_dict(d, u)
+                        && !ud.has(key)
+                    {
+                        ud.set(key, val.clone());
+                        d.set(u, Obj::Dict(ud));
+                    }
+                }
+            }
+
+            // 2b. For non-redacted surviving ancestors whose `key` was read ONLY by removed widgets
+            //     (zero surviving unredacted readers), remove `key` directly without touching the other key.
+            for h in dead_holders {
+                if gone.contains(&h) || redacted_own.contains(&h) || live_holders.contains(&h) || is_non_field_obj(d, h) {
+                    continue;
+                }
+                if let Some(mut hd) = get_only_dict(d, h) {
+                    let mut removed_any = hd.remove(key).is_some();
+                    if key == b"V" {
+                        removed_any |= hd.remove(b"RV").is_some() | hd.remove(b"I").is_some();
+                    }
+                    if removed_any {
+                        if key == b"V" {
+                            cleared_fields.insert(h);
+                        }
+                        d.set(h, Obj::Dict(hd));
+                        if counted_fields.insert(h) {
+                            report.fields_cleared += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut seen: HashSet<Ref> = HashSet::new();
     let mut parent_seeded = false;
 
     loop {
@@ -4560,7 +5001,8 @@ fn scrub_form(
                 .filter_map(|k| resolve_ref(d, k))
                 .filter(|k| !is_non_field_obj(d, *k) && d.key(*k, b"T").is_none())
                 .collect();
-            let mut took = parent_took.contains(&r) || widget_kids.iter().any(|w| gone.contains(w));
+            let is_retained = retained_hybrids.contains(&r);
+            let mut took = is_retained || parent_took.contains(&r) || widget_kids.iter().any(|w| gone.contains(w));
             let mut clear = took
                 || (!named && parent_cleared)
                 || field_value_holds(d, f.get(b"V"), terms)
@@ -4568,6 +5010,16 @@ fn scrub_form(
                 || field_value_holds(d, f.get(b"RV"), terms)
                 || choice_index_holds(d, &f, opt.as_deref().map(Vec::as_slice), terms);
             let mut changed = false;
+            if is_retained {
+                for &k in HYBRID_ANNOT_KEYS {
+                    changed |= f.remove(k).is_some();
+                }
+                for &k in &[b"TU".as_slice(), b"TM"] {
+                    if field_value_holds(d, f.get(k), terms) {
+                        changed |= f.remove(k).is_some();
+                    }
+                }
+            }
             if !kids.is_empty() {
                 let mut k = keep(d, &kids);
                 let mut kids_changed = k.len() != kids.len();
@@ -4585,12 +5037,25 @@ fn scrub_form(
                             stack.push((kr, opt.clone(), prop_clear));
                         }
                     } else if let Obj::Dict(kd) = item {
+                        if took && kd.has(b"T") {
+                            for key in [b"V".as_slice(), b"DV"] {
+                                if !kd.has(key)
+                                    && f.has(key)
+                                    && !field_value_holds(d, f.get(key), terms)
+                                    && let Some(val) = shared_value(d, r, key, &mut shared_cache)
+                                {
+                                    kd.set(key, val);
+                                    kids_changed = true;
+                                }
+                            }
+                        }
                         let (ch, child_took) = scrub_inline_kid(
                             d,
                             kd,
                             opt.as_ref(),
                             clear,
                             gone,
+                            &drop_refs,
                             terms,
                             &mut stack,
                             &mut clear_ap_refs,
@@ -4636,7 +5101,7 @@ fn scrub_form(
                     ap_removed |= f.remove(b"AP").is_some();
                     ap_removed |= f.remove(b"AS").is_some();
                 }
-                if (had > 0 || took) && !counted_gone_named.contains(&r) {
+                if (had > 0 || took) && counted_fields.insert(r) {
                     report.fields_cleared += 1;
                 }
                 if had > 0 || ap_removed {
@@ -4657,8 +5122,46 @@ fn scrub_form(
                 stack.push((par, opt, false));
             }
         }
+        for &rh in &retained_order {
+            if !seen.contains(&rh) {
+                let opt = inherited_opt(d, rh);
+                stack.push((rh, opt, false));
+            }
+        }
         if stack.is_empty() {
             break;
+        }
+    }
+
+    // Phase 3: Shadow redacted surviving fields independently per key (`/V` vs `/DV`) when an
+    // unredacted ancestor still carries a live value so the redacted field does not inherit it.
+    for (key, set) in [(b"V".as_slice(), &redacted_v_fields), (b"DV".as_slice(), &redacted_dv_fields)] {
+        if set.is_empty() {
+            continue;
+        }
+        let mut nh_cache: HashMap<Ref, Option<Ref>> = HashMap::new();
+        let mut sorted: Vec<Ref> = set.iter().copied().collect();
+        sorted.sort_by_key(|r| (r.src, r.num, r.gn));
+        for r in sorted {
+            if is_non_field_obj(d, r) || d.key(r, key).is_some() {
+                continue;
+            }
+            let par = d
+                .key(r, b"Parent")
+                .and_then(|o| resolve_ref(d, &o))
+                .or_else(|| parent_map.get(&r).copied());
+            let Some(par) = par else { continue };
+            if nearest_key_holder(d, par, key, &parent_map, &mut nh_cache).is_some()
+                && let Some(mut fd) = get_only_dict(d, r)
+            {
+                let empty = if inherited_ft(d, r, &parent_map).as_deref() == Some(b"Btn") {
+                    Obj::name(b"Off")
+                } else {
+                    Obj::Str(Vec::new())
+                };
+                fd.set(key, empty);
+                d.set(r, Obj::Dict(fd));
+            }
         }
     }
 
@@ -5977,7 +6480,6 @@ fn remove_hidden_media(d: &mut EditDoc, terms: &[String], report: &mut RedactRep
     let mut rm_inline_parents: HashSet<Ref> = HashSet::new();
     let mut rm_inline_widgets: Vec<Dict> = Vec::new();
     let mut rm_inline_movies: Vec<String> = Vec::new();
-    let mut rm_inline_named_widgets: usize = 0;
     for (_, loc, a) in annot_items(d) {
         let subtype = d.dget(&a, b"Subtype").and_then(|o| o.as_name().map(|n| String::from_utf8_lossy(n).into_owned())).unwrap_or_default();
         if reader_core::media::is_media_subtype(&subtype) {
@@ -5995,7 +6497,6 @@ fn remove_hidden_media(d: &mut EditDoc, terms: &[String], report: &mut RedactRep
                             &mut rm_inline_parents,
                             &mut rm_inline_widgets,
                             &mut rm_inline_movies,
-                            &mut rm_inline_named_widgets,
                         );
                         rm_inline.entry(page).or_default().insert(index);
                     }
@@ -6020,7 +6521,6 @@ fn remove_hidden_media(d: &mut EditDoc, terms: &[String], report: &mut RedactRep
                     &mut rm_inline_parents,
                     &mut rm_inline_widgets,
                     &mut rm_inline_movies,
-                    &mut rm_inline_named_widgets,
                 );
             }
         }
@@ -6029,8 +6529,8 @@ fn remove_hidden_media(d: &mut EditDoc, terms: &[String], report: &mut RedactRep
             .copied()
             .filter(|&r| d.key(r, b"Subtype").and_then(|o| d.resolve(&o).as_name().map(|n| n == b"Widget")) == Some(true))
             .collect();
-        if !extra_gone.is_empty() || !rm_inline_parents.is_empty() || rm_inline_named_widgets > 0 {
-            scrub_form(d, &extra_gone, &rm_inline_parents, rm_inline_named_widgets, &[], report);
+        if !extra_gone.is_empty() || !rm_inline_parents.is_empty() || !rm_inline_widgets.is_empty() {
+            scrub_form(d, &extra_gone, &rm_inline_parents, &rm_inline_widgets, &[], report);
         }
         report.actions_removed += sweep_actions(d, &rm, &rm_inline_widgets, &rm_inline_movies);
     }

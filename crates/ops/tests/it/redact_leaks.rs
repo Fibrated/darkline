@@ -1707,6 +1707,112 @@ fn audit_hardening_form_and_action_edge_cases() {
     assert!(kept_exclude_fields, "SetPages surviving unnamed widget failed to keep Exclude /SubmitForm /Fields intact");
 }
 
+/// Retained hybrid widget parents strip annotation secrets while preserving surviving children,
+/// and inherited `/V` and `/DV` values are isolated independently per key using shared indirect
+/// objects (no output bloat, no shadowing of live `/V` when clearing `/DV`, form-only widgets and
+/// split child fields preserved, and orphan inherited values from indirect or inline removed
+/// widgets cleared).
+fn hybrid_parents_and_inherited_field_values_are_isolated() {
+    // 1. Retained hybrid widget (obj 6) with:
+    //    - surviving named child (obj 7, own /V)
+    //    - surviving named child (obj 8, inheriting hybrid's /V (KEEP_INHERITED))
+    //    - surviving split named child (obj 9) with unnamed widget kid (obj 22) inheriting /V
+    //    Plus surviving hybrid `total /V (KEEP_TOTAL)` (obj 10) with hit named kid `note` (obj 11),
+    //    independent /V vs /DV (obj 12 -> 13 -> hit 14 + surviving unnamed widget 15 with own /DV),
+    //    form-only surviving widget (obj 18) sharing parent (obj 16) with hit widget (obj 17),
+    //    orphan inherited /V (SECRET_ORPHAN) on parent (obj 19) whose only kid (obj 20) is hit,
+    //    and orphan inherited /V (SECRET_INLINE_ORPHAN) on parent (obj 23) whose only inline named
+    //    widget is hit.
+    let bytes = build(
+        &[
+            obj("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R 10 0 R 12 0 R 16 0 R 19 0 R 23 0 R] /CO [6 0 R] >> >>"),
+            obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /Annots [6 0 R 7 0 R 8 0 R 10 0 R 11 0 R 14 0 R 15 0 R 17 0 R 20 0 R 22 0 R << /Type /Annot /Subtype /Widget /T (inleaf) /Rect [20 140 80 180] /Parent 23 0 R >>] >>"),
+            stream("", b"BT /F1 20 Tf 20 50 Td (public) Tj ET"),
+            obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+            // 6: Hit hybrid widget with annotation secrets + /V (KEEP_INHERITED) + surviving kids 7, 8, 9 + inline named child.
+            obj("<< /Type /Annot /Subtype /Widget /FT /Tx /T (group) /V (KEEP_INHERITED) /Contents (SECRET_HYBRID_NOTE) /Rect [20 140 80 180] /AP << /N 21 0 R >> /Kids [7 0 R 8 0 R 9 0 R << /Type /Annot /Subtype /Widget /T (inchild) /Rect [150 70 190 90] >>] >>"),
+            obj("<< /Type /Annot /Subtype /Widget /T (own) /V (KEEP_OWN) /Rect [100 10 140 30] /Parent 6 0 R >>"),
+            obj("<< /Type /Annot /Subtype /Widget /T (inh) /Rect [150 10 190 30] /Parent 6 0 R >>"),
+            // 9: Surviving split named child under retained hybrid 6, owning unnamed widget 22.
+            obj("<< /T (split) /Parent 6 0 R /Kids [22 0 R] >>"),
+            // 10 & 11: Surviving hybrid `total /V (KEEP_TOTAL)` with redacted named kid `note` (obj 11).
+            obj("<< /Type /Annot /Subtype /Widget /FT /Tx /T (total) /V (KEEP_TOTAL) /Rect [100 40 140 60] /Kids [11 0 R] >>"),
+            obj("<< /Type /Annot /Subtype /Widget /T (note) /V (SECRET_NOTE_KID) /Rect [20 140 80 180] /Parent 10 0 R >>"),
+            // 12, 13, 14, 15: Independent /V vs /DV (g /V (KEEP_GP) -> p /DV (SECRET_DV) -> hit named c + live unnamed w with own /DV).
+            obj("<< /FT /Tx /T (gp) /V (KEEP_GP) /Kids [13 0 R] >>"),
+            obj("<< /T (mid) /DV (SECRET_DV) /Parent 12 0 R /Kids [14 0 R 15 0 R] >>"),
+            obj("<< /Type /Annot /Subtype /Widget /T (gone_c) /Rect [20 140 80 180] /Parent 13 0 R >>"),
+            obj("<< /Type /Annot /Subtype /Widget /DV (KEEP_OWN_DV) /Rect [100 70 140 90] /Parent 13 0 R >>"),
+            // 16, 17, 18: Form-only surviving widget 18 (not in /Annots, has /P 3 0 R) sharing parent 16 (/V KEEP_FORM_ONLY /DV KEEP_DEF) with hit widget 17.
+            obj("<< /FT /Tx /T (fo) /V (KEEP_FORM_ONLY) /DV (KEEP_DEF) /Kids [17 0 R 18 0 R] >>"),
+            obj("<< /Type /Annot /Subtype /Widget /T (hit_fo) /Rect [20 140 80 180] /Parent 16 0 R >>"),
+            obj("<< /Type /Annot /Subtype /Widget /T (live_fo) /Rect [100 100 140 120] /P 3 0 R /Parent 16 0 R >>"),
+            // 19 & 20: Orphan parent with /V (SECRET_ORPHAN) whose only widget 20 (with own /DV) is hit.
+            obj("<< /FT /Tx /T (orph) /V (SECRET_ORPHAN) /Kids [20 0 R] >>"),
+            obj("<< /Type /Annot /Subtype /Widget /T (leaf) /DV (own_dv) /Rect [20 140 80 180] /Parent 19 0 R >>"),
+            // 21: Hybrid widget's /AP stream holding SECRET_HYBRID_AP.
+            stream("/Type /XObject /Subtype /Form /BBox [0 0 60 40]", b"BT /F1 10 Tf (SECRET_HYBRID_AP) Tj ET"),
+            // 22: Surviving unnamed widget kid of split field 9.
+            obj("<< /Type /Annot /Subtype /Widget /Rect [150 40 190 60] /Parent 9 0 R >>"),
+            // 23: Orphan parent with /V (SECRET_INLINE_ORPHAN) whose only hit child is an inline named widget.
+            obj("<< /FT /Tx /T (inorph) /V (SECRET_INLINE_ORPHAN) >>"),
+        ],
+        "",
+    );
+    let ask = Ask { terms: vec![], remove_hidden: false, ..Ask::new(vec![(0, vec![[10.0, 15.0, 90.0, 70.0]])]) };
+    let out = redact_save(&bytes, &ask).unwrap();
+    assert_eq!(leaks(&out, None), Vec::<String>::new(), "hybrid or inherited field leaked SECRET");
+    let reopened = edit::open(Arc::new(Bytes::Owned(out.clone())), None, None).unwrap();
+    let fields = edit::forms::fields(&reopened);
+    let by_name: std::collections::HashMap<_, _> = fields.iter().map(|f| (f.name.as_str(), f)).collect();
+    assert_eq!(by_name["group.own"].value, edit::forms::Value::Text("KEEP_OWN".into()));
+    assert_eq!(by_name["group.inh"].value, edit::forms::Value::Text("KEEP_INHERITED".into()));
+    assert_eq!(by_name["group.split"].value, edit::forms::Value::Text("KEEP_INHERITED".into()));
+    assert_eq!(by_name["total"].value, edit::forms::Value::Text("KEEP_TOTAL".into()));
+    assert_eq!(by_name["gp.mid"].value, edit::forms::Value::Text("KEEP_GP".into()), "clearing /DV shadowed live /V");
+    assert_eq!(by_name["fo.live_fo"].value, edit::forms::Value::Text("KEEP_FORM_ONLY".into()));
+    assert_eq!(by_name["fo.live_fo"].default, Some(edit::forms::Value::Text("KEEP_DEF".into())));
+    // Cross-API parity: Inspector::form() must agree with edit::forms::fields() and see the inline named child.
+    let ins_form = reader_ops::inspect::Inspector::open(Arc::new(Bytes::Owned(out)), None).unwrap().form();
+    let ins_by_name: std::collections::HashMap<_, _> = ins_form.fields.iter().map(|f| (f.name.as_str(), f)).collect();
+    assert_eq!(ins_by_name["group.own"].value.as_ref().and_then(|v| v.as_str()), Some("KEEP_OWN"));
+    assert_eq!(ins_by_name["group.inh"].value.as_ref().and_then(|v| v.as_str()), Some("KEEP_INHERITED"));
+    assert_eq!(ins_by_name["group.split"].value.as_ref().and_then(|v| v.as_str()), Some("KEEP_INHERITED"));
+    assert_eq!(ins_by_name["group.inchild"].value.as_ref().and_then(|v| v.as_str()), Some("KEEP_INHERITED"));
+    assert_eq!(ins_by_name["total"].value.as_ref().and_then(|v| v.as_str()), Some("KEEP_TOTAL"));
+    assert_eq!(ins_by_name["gp.mid"].value.as_ref().and_then(|v| v.as_str()), Some("KEEP_GP"));
+    assert_eq!(ins_by_name["fo.live_fo"].value.as_ref().and_then(|v| v.as_str()), Some("KEEP_FORM_ONLY"));
+    assert_eq!(ins_by_name["fo.live_fo"].default.as_ref().and_then(|v| v.as_str()), Some("KEEP_DEF"));
+
+    // 2. Shared-value deduplication: pushing a large /V down to 80 surviving kids must NOT bloat output 80x.
+    let big_val = "A".repeat(16_384);
+    let mut objs = vec![
+        obj("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] >> >>"),
+        obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        Vec::new(), // placeholder for page 3
+        stream("", b"BT /F1 20 Tf 20 50 Td (public) Tj ET"),
+        obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+        Vec::new(), // placeholder for hybrid 6
+    ];
+    let mut annots_refs = vec!["6 0 R".to_string()];
+    let mut kid_refs = Vec::new();
+    for i in 0..80 {
+        let num = 7 + i;
+        annots_refs.push(format!("{num} 0 R"));
+        kid_refs.push(format!("{num} 0 R"));
+        objs.push(obj(&format!("<< /Type /Annot /Subtype /Widget /T (k{i}) /Rect [100 10 120 20] /Parent 6 0 R >>")));
+    }
+    objs[2] = obj(&format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /Annots [{}] >>", annots_refs.join(" ")));
+    objs[5] = obj(&format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T (big) /V ({big_val}) /Rect [20 140 80 180] /Kids [{}] >>", kid_refs.join(" ")));
+    let big_pdf = build(&objs, "");
+    let big_out = redact_save(&big_pdf, &ask).unwrap();
+    assert!(big_out.len() < big_pdf.len() * 3, "inherited value push-down bloated output: {} -> {}", big_pdf.len(), big_out.len());
+    let big_reopened = edit::open(Arc::new(Bytes::Owned(big_out)), None, None).unwrap();
+    let big_fields = edit::forms::fields(&big_reopened);
+    assert!(big_fields.iter().any(|f| f.name == "big.k0" && f.value == edit::forms::Value::Text(big_val.clone())));
+}
+
 #[test]
 fn redaction_leaves_nothing_in_any_channel() {
     let cases: &[(&str, fn())] = &[
@@ -1755,6 +1861,7 @@ fn redaction_leaves_nothing_in_any_channel() {
         ("form_scrub_handles_multisource_choice_i_co_and_parent_only_widgets", form_scrub_handles_multisource_choice_i_co_and_parent_only_widgets),
         ("action_sweep_covers_all_owners_and_preserves_live_targets", action_sweep_covers_all_owners_and_preserves_live_targets),
         ("audit_hardening_form_and_action_edge_cases", audit_hardening_form_and_action_edge_cases),
+        ("hybrid_parents_and_inherited_field_values_are_isolated", hybrid_parents_and_inherited_field_values_are_isolated),
     ];
     for (name, case) in cases {
         eprintln!("case: {name}");

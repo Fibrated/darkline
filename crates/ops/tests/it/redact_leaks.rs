@@ -1311,6 +1311,151 @@ fn annotation_closure_handles_minimal_seeds_indirect_media_and_chained_annots() 
     assert_eq!(leaks(&chain_out, None), Vec::<String>::new(), "chained overlay /Annots holder leaked");
 }
 
+/// Multi-source/`ReplacePages` and sourceless blank docs scrub `/AcroForm` and `/XFA`, choice
+/// fields clear `/I` (including inherited `/Opt` and stream `/RV`), `/CO` prunes removed widgets,
+/// and indirect `/Subtype`, mixed inline/indirect `/Kids`, inline widgets, and `/Parent`-only
+/// widgets + siblings clear values and appearances without corrupting non-field targets.
+fn form_scrub_handles_multisource_choice_i_co_and_parent_only_widgets() {
+    // 1. Multi-source ReplacePages & SetPages: incoming source's /AcroForm values and /XFA must be scrubbed.
+    let base_pdf = build(
+        &[
+            obj("<< /Type /Catalog /Pages 2 0 R >>"),
+            obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>"),
+            stream("", b"BT /F1 20 Tf 20 50 Td (base) Tj ET"),
+            obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+        ],
+        "",
+    );
+    let rev_pdf = build(
+        &[
+            obj("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] /XFA 7 0 R /NeedsRendering true >> >>"),
+            obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /Annots [6 0 R] >>"),
+            stream("", b"BT /F1 20 Tf 20 50 Td (rev) Tj ET"),
+            obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+            obj("<< /Type /Annot /Subtype /Widget /FT /Tx /T (ssn) /V (SECRET_REV_VAL) /Rect [100 100 160 120] >>"),
+            stream("", b"<xfa>SECRET_REV_XFA</xfa>"),
+        ],
+        "",
+    );
+    let mut d = edit::open(Arc::new(Bytes::Owned(base_pdf.clone())), None, None).unwrap();
+    let s1 = d.add_source(Arc::new(Source::open(Arc::new(Bytes::Owned(rev_pdf.clone())), None, 1).unwrap()));
+    d.apply(Op::ReplacePages { source: s1, mappings: vec![(0, 0)], append_unmatched: false, id: "rp".into(), date: "D:20260101000000Z".into() }).unwrap();
+    let rep = redact::redact(&mut d, &[], &[], None, &["SECRET_REV_VAL".into()], false).unwrap();
+    assert!(rep.xfa_removed && rep.fields_cleared >= 1, "ReplacePages form/XFA not scrubbed: {rep:?}");
+    let out = d.to_bytes(&SaveOptions::default()).unwrap();
+    assert_eq!(leaks(&out, None), Vec::<String>::new(), "ReplacePages form or XFA leaked");
+
+    // SetPages with both sources active.
+    let mut d = edit::open(Arc::new(Bytes::Owned(base_pdf)), None, None).unwrap();
+    let s1 = d.add_source(Arc::new(Source::open(Arc::new(Bytes::Owned(rev_pdf)), None, 1).unwrap()));
+    d.set_pages(vec![edit::Pick { source: 0, page: 0, rotate: 0 }, edit::Pick { source: s1, page: 0, rotate: 0 }], edit::AssembleOptions::default()).unwrap();
+    redact::redact(&mut d, &[], &[], None, &["SECRET_REV_VAL".into()], false).unwrap();
+    let out = d.to_bytes(&SaveOptions::default()).unwrap();
+    assert_eq!(leaks(&out, None), Vec::<String>::new(), "SetPages secondary form or XFA leaked");
+
+    // 2. Sourceless blank document with /AcroForm + /XFA still scrubs form values and XFA.
+    let mut blank = edit::new_blank(1, [200.0, 200.0]).unwrap();
+    let w_ref = blank.add(Obj::Dict({
+        let mut wd = reader_ops::pdf::Dict::new();
+        wd.set("Type", Obj::name(b"Annot"));
+        wd.set("Subtype", Obj::name(b"Widget"));
+        wd.set("FT", Obj::name(b"Tx"));
+        wd.set("T", Obj::Str(b"blank_field".to_vec()));
+        wd.set("V", Obj::Str(b"SECRET_BLANK".to_vec()));
+        wd.set("Rect", Obj::Array(vec![Obj::Int(20), Obj::Int(140), Obj::Int(80), Obj::Int(180)]));
+        wd
+    }));
+    let xfa_ref = blank.add(Obj::Stream(Box::new(reader_ops::pdf::StreamObj { dict: reader_ops::pdf::Dict::new(), data: reader_ops::pdf::Data::Bytes(Arc::from(b"<xfa>SECRET_BLANK_XFA</xfa>".as_slice())) })));
+    let mut af = reader_ops::pdf::Dict::new();
+    af.set("Fields", Obj::Array(vec![Obj::Ref(w_ref)]));
+    af.set("XFA", Obj::Ref(xfa_ref));
+    let root = blank.root().unwrap();
+    let mut cat = blank.get_dict(root).unwrap();
+    cat.set("AcroForm", Obj::Dict(af));
+    blank.set(root, Obj::Dict(cat));
+    let rep = redact::redact(&mut blank, &[], &[], None, &["SECRET_BLANK".into()], false).unwrap();
+    assert!(rep.xfa_removed && rep.fields_cleared >= 1, "sourceless blank doc form/XFA skipped: {rep:?}");
+    let out = blank.to_bytes(&SaveOptions::default()).unwrap();
+    assert_eq!(leaks(&out, None), Vec::<String>::new(), "sourceless blank doc leaked");
+
+    // 3. Choice /I, stream /RV, /CO pruning, indirect /Subtype, mixed inline/indirect /Kids,
+    //    inline unnamed widget, /Parent-only widget + sibling /AP, and non-field /Parent protection.
+    let form_pdf = build(
+        &[
+            obj("<< /Type /Catalog /Pages 2 0 R /AcroForm 6 0 R >>"),
+            obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /Annots [8 0 R 9 0 R 10 0 R 11 0 R 13 0 R 15 0 R 16 0 R 18 0 R 19 0 R 21 0 R 23 0 R << /Type /Annot /Subtype /Widget /Rect [20 140 80 180] /Parent 24 0 R >>] >>"),
+            stream("", b"BT /F1 20 Tf 20 50 Td (public) Tj ET"),
+            obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+            // 6: AcroForm with /CO referencing hit widget 10 and surviving field 11.
+            obj("<< /Fields [7 0 R 10 0 R 11 0 R 12 0 R 14 0 R 17 0 R 24 0 R] /CO [10 0 R 11 0 R] >>"),
+            // 7: Choice field with /V (Yes) /I [1] whose widget 8 is redacted (widget 9 survives -> /I must go).
+            obj("<< /FT /Ch /T (consent) /Opt [(No) (Yes)] /V (Yes) /I [1] /Kids [8 0 R 9 0 R] >>"),
+            obj("<< /Type /Annot /Subtype /Widget /Rect [20 140 80 180] /Parent 7 0 R >>"),
+            obj("<< /Type /Annot /Subtype /Widget /Rect [100 10 140 30] /Parent 7 0 R >>"),
+            // 10: Hit named widget listed in /CO — must leave /CO so SECRET_CO isn't kept reachable.
+            obj("<< /Type /Annot /Subtype /Widget /FT /Tx /T (calc) /V (SECRET_CO) /Rect [20 140 80 180] >>"),
+            // 11: Choice field with /I [1] only (no /V) + indirect /Subtype /Widget (obj 25) + /AP -> /I and /AP must go.
+            obj("<< /Type /Annot /Subtype 25 0 R /FT /Ch /T (tier) /Opt [[(0) (Public)] [(1) (SECRET_OPT)]] /I [1] /Rect [100 40 140 60] /AP << /N 30 0 R >> >>"),
+            // 12 & 13: Field with stream /RV holding SECRET_RV + indirect /Subtype /Widget (obj 25).
+            obj("<< /FT /Tx /T (rich) /RV 26 0 R /Kids [13 0 R] >>"),
+            obj("<< /Type /Annot /Subtype 25 0 R /Rect [100 70 140 90] /Parent 12 0 R /AP << /N 27 0 R >> >>"),
+            // 14, 15, 16: Mixed inline + indirect /Kids under cleared parent 14 -> indirect widget 16 loses /AP.
+            obj("<< /FT /Tx /T (mixed) /V (SECRET_MIXED) /Kids [<< /Kids [16 0 R] >> 15 0 R] >>"),
+            obj("<< /Type /Annot /Subtype /Widget /Rect [100 100 140 120] /Parent 14 0 R >>"),
+            obj("<< /Type /Annot /Subtype /Widget /Rect [145 100 185 120] /Parent 14 0 R /AP << /N 28 0 R >> >>"),
+            // 17, 18, 19: Listed parent 17 with /Parent-only hit widget 18 and /Parent-only surviving sibling 19 (not in /Kids).
+            obj("<< /FT /Tx /T (par_only) /V (SECRET_PAR_ONLY) >>"),
+            obj("<< /Type /Annot /Subtype /Widget /Rect [20 140 80 180] /Parent 17 0 R >>"),
+            obj("<< /Type /Annot /Subtype /Widget /Rect [145 40 185 60] /Parent 17 0 R /AP << /N 29 0 R >> >>"),
+            // 20 & 21: Unlisted parent 20 (not in /Fields) with hit unnamed widget 21.
+            obj("<< /FT /Tx /T (unlisted_par) /V (SECRET_UNLISTED_PAR) >>"),
+            obj("<< /Type /Annot /Subtype /Widget /Rect [20 140 80 180] /Parent 20 0 R >>"),
+            // 22 & 23: Malformed widget 23 with /Parent pointing at Page 3 (must not corrupt Page 3).
+            obj("<< /FT /Tx /T (keep_ok) /V (KEEP_PUBLIC) >>"),
+            obj("<< /Type /Annot /Subtype /Widget /Rect [20 140 80 180] /Parent 3 0 R >>"),
+            // 24: Parent cleared via hit inline unnamed widget in /Annots.
+            obj("<< /FT /Tx /T (inline_hit_par) /V (SECRET_INLINE_HIT_PAR) >>"),
+            // 25: Indirect /Widget subtype name.
+            obj("/Widget"),
+            // 26..29: Stream /RV and /AP streams holding secrets.
+            stream("", b"SECRET_RV"),
+            stream("/Type /XObject /Subtype /Form /BBox [0 0 40 20]", b"BT /F1 10 Tf (SECRET_AP_RV) Tj ET"),
+            stream("/Type /XObject /Subtype /Form /BBox [0 0 40 20]", b"BT /F1 10 Tf (SECRET_AP_MIX) Tj ET"),
+            stream("/Type /XObject /Subtype /Form /BBox [0 0 40 20]", b"BT /F1 10 Tf (SECRET_AP_SIB) Tj ET"),
+            stream("/Type /XObject /Subtype /Form /BBox [0 0 40 20]", b"BT /F1 10 Tf (SECRET_AP_TIER) Tj ET"),
+        ],
+        "",
+    );
+    let ask = Ask {
+        terms: vec!["SECRET_OPT".into(), "SECRET_RV".into(), "SECRET_MIXED".into()],
+        remove_hidden: false,
+        ..Ask::new(vec![(0, vec![[10.0, 15.0, 90.0, 70.0]])])
+    };
+    let out = redact_save(&form_pdf, &ask).unwrap();
+    let src = Source::open(Arc::new(Bytes::Owned(out.clone())), None, 0).unwrap();
+    let af = src.get_dict(src.root().num, src.root().gn).unwrap().get(b"AcroForm").cloned().unwrap();
+    let af_dict = match af { Obj::Ref(r) => src.get_dict(r.num, r.gn).unwrap(), Obj::Dict(d) => d, _ => panic!() };
+    let co = af_dict.get(b"CO").and_then(|o| o.as_array()).cloned().unwrap_or_default();
+    assert_eq!(co.len(), 1, "hit widget 10 was not pruned from /CO: {co:?}");
+    let fields = reader_ops::inspect::Inspector::open(Arc::new(Bytes::Owned(out.clone())), None).unwrap().form().fields;
+    for f in &fields {
+        if f.name == "consent" || f.name == "tier" {
+            assert!(f.selected.is_empty(), "choice field {} retained /I selection: {:?}", f.name, f.selected);
+        }
+    }
+    let hay = scan(&out, None);
+    for secret in [
+        b"SECRET_CO".as_slice(), b"SECRET_RV", b"SECRET_MIXED", b"SECRET_PAR_ONLY",
+        b"SECRET_UNLISTED_PAR", b"SECRET_INLINE_HIT_PAR", b"SECRET_AP_RV", b"SECRET_AP_MIX", b"SECRET_AP_SIB", b"SECRET_AP_TIER",
+    ] {
+        assert!(!holds(&hay, secret), "form scrub leaked {}", String::from_utf8_lossy(secret));
+    }
+    assert!(holds(&hay, b"public"), "malformed /Parent -> Page corrupted page content");
+}
+
 #[test]
 fn redaction_leaves_nothing_in_any_channel() {
     let cases: &[(&str, fn())] = &[
@@ -1356,6 +1501,7 @@ fn redaction_leaves_nothing_in_any_channel() {
         ("duplicate_kids_redacts_all_areas_without_overwriting", duplicate_kids_redacts_all_areas_without_overwriting),
         ("direct_redact_is_transactional_and_records_rewrite_state", direct_redact_is_transactional_and_records_rewrite_state),
         ("annotation_closure_handles_minimal_seeds_indirect_media_and_chained_annots", annotation_closure_handles_minimal_seeds_indirect_media_and_chained_annots),
+        ("form_scrub_handles_multisource_choice_i_co_and_parent_only_widgets", form_scrub_handles_multisource_choice_i_co_and_parent_only_widgets),
     ];
     for (name, case) in cases {
         eprintln!("case: {name}");

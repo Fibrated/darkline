@@ -2792,6 +2792,7 @@ pub(crate) fn redact_inner(d: &mut EditDoc, areas: &[(usize, Vec<[f64; 4]>)], im
     // Widgets an area took (their fields' values go too) and, per page, the marked content that
     // lost something (its structure elements' alternate text goes).
     let mut gone: std::collections::HashSet<Ref> = std::collections::HashSet::new();
+    let mut gone_parents: std::collections::HashSet<Ref> = std::collections::HashSet::new();
     // Every annotation an area took, by object: a malformed file can list one on two pages, and
     // the same video must not survive on the other page.
     let mut removed: std::collections::HashSet<Ref> = std::collections::HashSet::new();
@@ -2901,6 +2902,13 @@ pub(crate) fn redact_inner(d: &mut EditDoc, areas: &[(usize, Vec<[f64; 4]>)], im
                         }
                     } else {
                         record_inline_family(d, &ad, &mut kinds, &mut removed);
+                        if is_subtype(d, &ad, b"Widget") {
+                            if ad.has(b"T") {
+                                report.fields_cleared += 1;
+                            } else if let Some(par) = ad.get(b"Parent").and_then(|o| resolve_dict_ref(d, o)) {
+                                gone_parents.insert(par);
+                            }
+                        }
                     }
                 } else {
                     keep.push(a);
@@ -2988,7 +2996,7 @@ pub(crate) fn redact_inner(d: &mut EditDoc, areas: &[(usize, Vec<[f64; 4]>)], im
             d.set(img_ref, Obj::Stream(Box::new(stream)));
         }
     }
-    scrub_form(d, &gone, &terms, &mut report);
+    scrub_form(d, &gone, &gone_parents, &terms, &mut report);
     scrub_structure(d, &lost, &terms, &mut report);
     if remove_hidden {
         if !report.hidden.is_empty() {
@@ -3000,72 +3008,334 @@ pub(crate) fn redact_inner(d: &mut EditDoc, areas: &[(usize, Vec<[f64; 4]>)], im
     Ok(report)
 }
 
-/// Form fields whose widget an area took, or whose value holds the redacted text: their values go,
-/// with the appearances that draw them; the widgets taken leave the form. The XFA, which holds every
-/// value again, goes.
-fn scrub_form(d: &mut EditDoc, gone: &std::collections::HashSet<Ref>, terms: &[String], report: &mut RedactReport) {
-    let Some(cat_ref) = d.root() else { return };
-    let Some(mut cat) = d.get_dict(cat_ref) else { return };
-    let Some(af_obj) = cat.get(b"AcroForm").cloned() else { return };
-    let mut af = d.resolve(&af_obj).as_dict().cloned().unwrap_or_default();
-    let mut af_changed = false;
-    if af.remove(b"XFA").is_some() {
-        af.remove(b"NeedsRendering");
-        report.xfa_removed = true;
-        af_changed = true;
+/// Active document catalogs whose `/AcroForm` trees can survive into a saved file:
+/// source 0 (or a sourceless blank doc's root) plus every source referenced by `d.picks()`.
+fn form_catalog_refs(d: &EditDoc) -> Vec<Ref> {
+    let mut out = Vec::new();
+    let active: HashSet<usize> = d.picks().iter().map(|p| p.source).collect();
+    if let Some(r) = d.root()
+        && (active.contains(&0) || active.is_empty())
+    {
+        out.push(r);
     }
-    let value_holds = |v: Option<&Obj>, d: &EditDoc| match v.map(|v| d.resolve(v)) {
+    for (idx, s) in d.sources.iter().enumerate() {
+        if active.contains(&idx) {
+            let r = s.root();
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
+/// Follow an indirect reference chain through source and overlay objects to its target `Ref`.
+fn resolve_dict_ref(d: &EditDoc, o: &Obj) -> Option<Ref> {
+    let mut cur = o.as_ref()?;
+    for _ in 0..32 {
+        match d.get(cur) {
+            Some(Obj::Ref(next)) if next != cur => cur = next,
+            _ => return Some(cur),
+        }
+    }
+    Some(cur)
+}
+
+fn is_non_field_obj(d: &EditDoc, r: Ref) -> bool {
+    let typ = d.key(r, b"Type").map(|o| d.resolve(&o));
+    let sub = d.key(r, b"Subtype").map(|o| d.resolve(&o));
+    typ.as_ref().and_then(|o| o.as_name()).is_some_and(|t| NON_ANNOT_TYPES.contains(&t))
+        || sub.as_ref().and_then(|o| o.as_name()).is_some_and(|s| NON_ANNOT_SUBTYPES.contains(&s))
+}
+
+fn field_value_holds(d: &EditDoc, v: Option<&Obj>, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return false;
+    }
+    match v.map(|v| d.resolve(v)) {
         Some(Obj::Str(s)) => holds(&crate::util::decode_text(&s), terms),
-        Some(Obj::Array(a)) => a.iter().any(|x| matches!(d.resolve(x), Obj::Str(s) if holds(&crate::util::decode_text(&s), terms))),
+        Some(Obj::Name(n)) => holds(&String::from_utf8_lossy(&n), terms),
+        Some(Obj::Stream(s)) => d.stream_decoded(&s).is_some_and(|b| holds(&crate::util::decode_text(&b), terms)),
+        Some(Obj::Array(a)) => a.iter().any(|x| match d.resolve(x) {
+            Obj::Str(s) => holds(&crate::util::decode_text(&s), terms),
+            Obj::Name(n) => holds(&String::from_utf8_lossy(&n), terms),
+            _ => false,
+        }),
         _ => false,
+    }
+}
+
+/// Whether a choice field's `/I` selected-index array points at an `/Opt` entry holding `terms`.
+fn choice_index_holds(d: &EditDoc, f: &Dict, opt: Option<&Obj>, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return false;
+    }
+    let Some(Obj::Array(idxs)) = f.get(b"I").map(|i| d.resolve(i)) else { return false };
+    let Some(Obj::Array(opts)) = opt.map(|o| d.resolve(o)) else { return false };
+    idxs.iter().any(|idx_obj| {
+        let Some(v) = d.resolve(idx_obj).as_f64() else { return false };
+        if !v.is_finite() || v < 0.0 || v.fract() != 0.0 {
+            return false;
+        }
+        let Some(entry) = opts.get(v as usize) else { return false };
+        match d.resolve(entry) {
+            Obj::Str(s) => holds(&crate::util::decode_text(&s), terms),
+            Obj::Array(pair) => pair.iter().any(|el| matches!(d.resolve(el), Obj::Str(s) if holds(&crate::util::decode_text(&s), terms))),
+            _ => false,
+        }
+    })
+}
+
+fn inherited_opt(d: &EditDoc, mut cur: Ref) -> Option<Obj> {
+    let mut seen = HashSet::new();
+    for _ in 0..32 {
+        if !seen.insert(cur) || is_non_field_obj(d, cur) {
+            break;
+        }
+        if let Some(opt) = d.key(cur, b"Opt") {
+            return Some(opt);
+        }
+        let Some(par) = d.key(cur, b"Parent").and_then(|o| resolve_dict_ref(d, &o)) else { break };
+        cur = par;
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scrub_inline_kid(
+    d: &mut EditDoc,
+    kd: &mut Dict,
+    inh_opt: Option<&Obj>,
+    parent_cleared: bool,
+    gone: &HashSet<Ref>,
+    terms: &[String],
+    stack: &mut Vec<(Ref, Option<Obj>)>,
+    clear_ap_refs: &mut HashSet<Ref>,
+    report: &mut RedactReport,
+    depth: usize,
+) -> bool {
+    if depth >= 32 {
+        return false;
+    }
+    let named = kd.has(b"T");
+    let opt = kd.get(b"Opt").cloned().or_else(|| inh_opt.cloned());
+    let mut changed = false;
+    let mut took = false;
+    let mut widget_kids: Vec<Ref> = Vec::new();
+    let kids: Vec<Obj> = match kd.get(b"Kids").map(|k| d.resolve(k)) {
+        Some(Obj::Array(k)) => k,
+        _ => vec![],
     };
-    let keep = |list: &[Obj]| -> Vec<Obj> { list.iter().filter(|o| !matches!(o, Obj::Ref(r) if gone.contains(r))).cloned().collect() };
-    // A widget taken that is a field of its own (named): the field goes with it, value and all.
-    for r in gone {
-        if d.get_dict(*r).is_some_and(|w| w.has(b"T")) {
+    if !kids.is_empty() {
+        widget_kids = kids
+            .iter()
+            .filter_map(|k| resolve_ref(d, k))
+            .filter(|k| !is_non_field_obj(d, *k) && d.get_dict(*k).is_some_and(|w| !w.has(b"T")))
+            .collect();
+        took = widget_kids.iter().any(|w| gone.contains(w));
+    }
+    let clear_self = if named {
+        took || field_value_holds(d, kd.get(b"V"), terms)
+            || field_value_holds(d, kd.get(b"DV"), terms)
+            || field_value_holds(d, kd.get(b"RV"), terms)
+            || choice_index_holds(d, kd, opt.as_ref(), terms)
+    } else {
+        parent_cleared
+    };
+    if !kids.is_empty() {
+        let mut kept: Vec<Obj> = kids.iter().filter(|o| !resolve_ref(d, o).is_some_and(|r| gone.contains(&r))).cloned().collect();
+        let mut kids_changed = kept.len() != kids.len();
+        for item in &mut kept {
+            if let Some(kr) = resolve_ref(d, item) {
+                if clear_self && !named {
+                    clear_ap_refs.insert(kr);
+                }
+                stack.push((kr, opt.clone()));
+            } else if let Obj::Dict(sub) = item {
+                kids_changed |= scrub_inline_kid(d, sub, opt.as_ref(), clear_self, gone, terms, stack, clear_ap_refs, report, depth + 1);
+            }
+        }
+        if kids_changed {
+            kd.set("Kids", Obj::Array(kept));
+            changed = true;
+        }
+    }
+    if named && clear_self {
+        let had = [b"V".as_slice(), b"DV", b"RV", b"I"].iter().filter(|k| kd.remove(k).is_some()).count();
+        for w in widget_kids.iter().filter(|w| !gone.contains(w)) {
+            if let Some(mut wd) = d.get_dict(*w)
+                && (wd.remove(b"AP").is_some() | wd.remove(b"AS").is_some() | wd.remove(b"I").is_some())
+            {
+                d.set(*w, Obj::Dict(wd));
+            }
+        }
+        if is_subtype(d, kd, b"Widget") {
+            kd.remove(b"AP");
+            kd.remove(b"AS");
+        }
+        if had > 0 || took {
             report.fields_cleared += 1;
         }
+        changed = true;
+    } else if !named
+        && clear_self
+        && (kd.remove(b"AP").is_some() | kd.remove(b"AS").is_some() | kd.remove(b"I").is_some())
+    {
+        changed = true;
     }
-    if let Some(Obj::Array(fields)) = af.get(b"Fields").map(|f| d.resolve(f)) {
-        let kept = keep(&fields);
-        if kept.len() != fields.len() {
-            af.set("Fields", Obj::Array(kept.clone()));
+    changed
+}
+
+/// Form fields whose widget an area took, or whose value holds the redacted text: their values go,
+/// with the appearances that draw them; the widgets taken leave the form and `/CO`. The XFA, which
+/// holds every value again, goes across all active catalogs.
+fn scrub_form(
+    d: &mut EditDoc,
+    gone: &std::collections::HashSet<Ref>,
+    gone_parents: &std::collections::HashSet<Ref>,
+    terms: &[String],
+    report: &mut RedactReport,
+) {
+    let keep = |d: &EditDoc, list: &[Obj]| -> Vec<Obj> {
+        list.iter().filter(|o| !resolve_ref(d, o).is_some_and(|r| gone.contains(&r))).cloned().collect()
+    };
+    let mut stack: Vec<(Ref, Option<Obj>)> = Vec::new();
+    let mut clear_ap_refs: HashSet<Ref> = HashSet::new();
+    let mut seen_af: HashSet<Ref> = HashSet::new();
+    let mut saw_form = false;
+
+    for cat_ref in form_catalog_refs(d) {
+        let Some(mut cat) = d.get_dict(cat_ref) else { continue };
+        let Some(af_obj) = cat.get(b"AcroForm").cloned() else { continue };
+        let af_ref = resolve_dict_ref(d, &af_obj);
+        if let Some(ar) = af_ref
+            && !seen_af.insert(ar)
+        {
+            continue;
+        }
+        let Some(mut af) = d.resolve(&af_obj).as_dict().cloned() else { continue };
+        saw_form = true;
+        let mut af_changed = false;
+        if af.remove(b"XFA").is_some() {
+            af.remove(b"NeedsRendering");
+            report.xfa_removed = true;
             af_changed = true;
         }
-        let mut stack: Vec<Ref> = kept.iter().filter_map(|o| o.as_ref()).collect();
-        let mut seen = std::collections::HashSet::new();
-        while let Some(r) = stack.pop() {
-            if !seen.insert(r) || seen.len() > 100_000 {
+        if !gone.is_empty() || !gone_parents.is_empty() || !terms.is_empty() {
+            if let Some(Obj::Array(co)) = af.get(b"CO").map(|c| d.resolve(c)) {
+                let kept_co = keep(d, &co);
+                if kept_co.len() != co.len() {
+                    if kept_co.is_empty() {
+                        af.remove(b"CO");
+                    } else {
+                        af.set("CO", Obj::Array(kept_co));
+                    }
+                    af_changed = true;
+                }
+            }
+            if let Some(Obj::Array(fields)) = af.get(b"Fields").map(|f| d.resolve(f)) {
+                let mut kept = keep(d, &fields);
+                let mut fields_changed = kept.len() != fields.len();
+                for o in &mut kept {
+                    if let Some(r) = resolve_ref(d, o) {
+                        stack.push((r, None));
+                    } else if let Obj::Dict(fd) = o {
+                        fields_changed |= scrub_inline_kid(d, fd, None, false, gone, terms, &mut stack, &mut clear_ap_refs, report, 0);
+                    }
+                }
+                if fields_changed {
+                    af.set("Fields", Obj::Array(kept));
+                    af_changed = true;
+                }
+            }
+        }
+        if af_changed {
+            if let Some(ar) = af_ref
+                && !is_non_field_obj(d, ar)
+            {
+                d.set(ar, Obj::Dict(af));
+            } else {
+                cat.set("AcroForm", Obj::Dict(af));
+                d.set(cat_ref, Obj::Dict(cat));
+            }
+        }
+    }
+
+    if gone.is_empty() && gone_parents.is_empty() && terms.is_empty() {
+        return;
+    }
+
+    // A widget taken that is a field of its own (named): the field goes with it, value and all.
+    let mut parent_took: HashSet<Ref> = gone_parents.iter().copied().filter(|&p| !is_non_field_obj(d, p)).collect();
+    for &r in gone {
+        if let Some(wd) = d.get_dict(r) {
+            if wd.has(b"T") {
+                if saw_form {
+                    report.fields_cleared += 1;
+                }
+            } else if let Some(par) = wd.get(b"Parent").and_then(|o| resolve_dict_ref(d, o))
+                && !is_non_field_obj(d, par)
+            {
+                parent_took.insert(par);
+            }
+        }
+    }
+
+    let mut seen: HashSet<Ref> = HashSet::new();
+    let mut cleared_fields: HashSet<Ref> = HashSet::new();
+    let mut parent_seeded = false;
+
+    loop {
+        while let Some((r, inh_opt)) = stack.pop() {
+            if !seen.insert(r) || is_non_field_obj(d, r) {
                 continue;
             }
             let Some(mut f) = d.get_dict(r) else { continue };
+            let opt = f.get(b"Opt").cloned().or(inh_opt);
             let kids: Vec<Obj> = match f.get(b"Kids").map(|k| d.resolve(k)) {
                 Some(Obj::Array(k)) => k,
                 _ => vec![],
             };
             // Its widgets: itself (a field and widget in one) or its kids without a name of their own.
-            let widget_kids: Vec<Ref> = kids.iter().filter_map(|k| k.as_ref()).filter(|k| d.get_dict(*k).is_some_and(|w| !w.has(b"T"))).collect();
-            let took = widget_kids.iter().any(|w| gone.contains(w));
+            let widget_kids: Vec<Ref> = kids
+                .iter()
+                .filter_map(|k| resolve_ref(d, k))
+                .filter(|k| !is_non_field_obj(d, *k) && d.get_dict(*k).is_some_and(|w| !w.has(b"T")))
+                .collect();
+            let took = parent_took.contains(&r) || widget_kids.iter().any(|w| gone.contains(w));
+            let clear = took
+                || field_value_holds(d, f.get(b"V"), terms)
+                || field_value_holds(d, f.get(b"DV"), terms)
+                || field_value_holds(d, f.get(b"RV"), terms)
+                || choice_index_holds(d, &f, opt.as_ref(), terms);
             let mut changed = false;
             if !kids.is_empty() {
-                let k = keep(&kids);
-                if k.len() != kids.len() {
-                    f.set("Kids", Obj::Array(k.clone()));
+                let mut k = keep(d, &kids);
+                let mut kids_changed = k.len() != kids.len();
+                for item in &mut k {
+                    if let Some(kr) = resolve_ref(d, item) {
+                        stack.push((kr, opt.clone()));
+                    } else if let Obj::Dict(kd) = item {
+                        kids_changed |= scrub_inline_kid(d, kd, opt.as_ref(), clear, gone, terms, &mut stack, &mut clear_ap_refs, report, 0);
+                    }
+                }
+                if kids_changed {
+                    f.set("Kids", Obj::Array(k));
                     changed = true;
                 }
-                stack.extend(k.iter().filter_map(|o| o.as_ref()));
             }
-            if took || value_holds(f.get(b"V"), d) || value_holds(f.get(b"DV"), d) {
-                let had = [b"V".as_slice(), b"DV", b"RV"].iter().filter(|k| f.remove(k).is_some()).count();
+            if clear {
+                cleared_fields.insert(r);
+                let had = [b"V".as_slice(), b"DV", b"RV", b"I"].iter().filter(|k| f.remove(k).is_some()).count();
                 // What the remaining widgets draw is the value: drawn again empty by readers.
                 for w in widget_kids.iter().filter(|w| !gone.contains(w)) {
                     if let Some(mut wd) = d.get_dict(*w)
-                        && (wd.remove(b"AP").is_some() | wd.remove(b"AS").is_some())
+                        && (wd.remove(b"AP").is_some() | wd.remove(b"AS").is_some() | wd.remove(b"I").is_some())
                     {
                         d.set(*w, Obj::Dict(wd));
                     }
                 }
-                if f.name(b"Subtype") == Some(b"Widget") {
+                if is_subtype(d, &f, b"Widget") {
                     f.remove(b"AP");
                     f.remove(b"AS");
                 }
@@ -3078,13 +3348,72 @@ fn scrub_form(d: &mut EditDoc, gone: &std::collections::HashSet<Ref>, terms: &[S
                 d.set(r, Obj::Dict(f));
             }
         }
+        if parent_seeded {
+            break;
+        }
+        parent_seeded = true;
+        for &par in &parent_took {
+            if !seen.contains(&par) {
+                let opt = inherited_opt(d, par);
+                stack.push((par, opt));
+            }
+        }
+        if stack.is_empty() {
+            break;
+        }
     }
-    if af_changed {
-        match af_obj {
-            Obj::Ref(ar) => d.set(ar, Obj::Dict(af)),
-            _ => {
-                cat.set("AcroForm", Obj::Dict(af));
-                d.set(cat_ref, Obj::Dict(cat));
+
+    for wr in clear_ap_refs {
+        if !gone.contains(&wr)
+            && !is_non_field_obj(d, wr)
+            && let Some(mut wd) = d.get_dict(wr)
+            && !wd.has(b"T")
+            && (wd.remove(b"AP").is_some() | wd.remove(b"AS").is_some() | wd.remove(b"I").is_some())
+        {
+            d.set(wr, Obj::Dict(wd));
+        }
+    }
+
+    // Clear appearances on surviving `/Parent`-only unnamed widgets (listed on a page, not in `/Kids`).
+    if !cleared_fields.is_empty() {
+        let mut seen_pages: HashSet<Ref> = HashSet::new();
+        let mut seen_holders: HashSet<Ref> = HashSet::new();
+        let mut cleared_widgets: HashSet<Ref> = HashSet::new();
+        for i in 0..d.page_count() {
+            let Ok(pid) = d.page(i) else { continue };
+            if !seen_pages.insert(pid) {
+                continue;
+            }
+            let (holder, mut list) = super::annots::annots_on(d, pid);
+            let hkey = holder.unwrap_or(pid);
+            if list.is_empty() || !seen_holders.insert(hkey) {
+                continue;
+            }
+            let mut list_changed = false;
+            for item in &mut list {
+                if let Some(wr) = resolve_ref(d, item) {
+                    if gone.contains(&wr) || is_non_field_obj(d, wr) || !cleared_widgets.insert(wr) {
+                        continue;
+                    }
+                    if d.key(wr, b"T").is_some() {
+                        continue;
+                    }
+                    if d.key(wr, b"Parent").and_then(|o| resolve_ref(d, &o)).is_some_and(|p| cleared_fields.contains(&p))
+                        && let Some(mut wd) = d.get_dict(wr)
+                        && (wd.remove(b"AP").is_some() | wd.remove(b"AS").is_some() | wd.remove(b"I").is_some())
+                    {
+                        d.set(wr, Obj::Dict(wd));
+                    }
+                } else if let Obj::Dict(wd) = item
+                    && !wd.has(b"T")
+                    && wd.get(b"Parent").and_then(|o| resolve_ref(d, o)).is_some_and(|p| cleared_fields.contains(&p))
+                    && (wd.remove(b"AP").is_some() | wd.remove(b"AS").is_some() | wd.remove(b"I").is_some())
+                {
+                    list_changed = true;
+                }
+            }
+            if list_changed {
+                let _ = super::annots::set_annots_on(d, pid, holder, list);
             }
         }
     }
@@ -4362,7 +4691,7 @@ fn remove_hidden_media(d: &mut EditDoc, terms: &[String], report: &mut RedactRep
             .filter(|&r| d.key(r, b"Subtype").and_then(|o| d.resolve(&o).as_name().map(|n| n == b"Widget")) == Some(true))
             .collect();
         if !extra_gone.is_empty() {
-            scrub_form(d, &extra_gone, &[], report);
+            scrub_form(d, &extra_gone, &HashSet::new(), &[], report);
         }
         sweep_actions(d, &rm);
     }

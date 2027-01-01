@@ -1311,6 +1311,110 @@ fn annotation_closure_handles_minimal_seeds_indirect_media_and_chained_annots() 
     assert_eq!(leaks(&chain_out, None), Vec::<String>::new(), "chained overlay /Annots holder leaked");
 }
 
+/// Action sweeping covers all owners (annotations, `/PresSteps` `/NavNode`, outlines, form fields,
+/// `/AcroForm /AA`, `/Names /JavaScript`, and multi-source catalogs), follows chains past depth 8
+/// and cycles without stack overflow, matches source-qualified `Ref`s, and preserves surviving
+/// `/Fields`, `/Hide /T`, `/Movie /T`, and live `/Next` actions.
+fn action_sweep_covers_all_owners_and_preserves_live_targets() {
+    let bytes = build(
+        &[
+            // 1: Catalog with /Outlines, /AcroForm (with own /AA + fields), and /Names /JavaScript.
+            obj("<< /Type /Catalog /Pages 2 0 R /Outlines 18 0 R /AcroForm << /AA << /WC << /S /Hide /T 6 0 R >> >> /Fields [7 0 R 20 0 R] >> /Names << /JavaScript << /Names [(init) << /S /JavaScript /JS (ok) /Next << /S /Rendition /AN 6 0 R /R << /S /MR /C << /D (SECRET_JS_NEXT) >> >> >> >>] >> >> >>"),
+            obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            // 3: Page with /PresSteps (/Type /NavNode) + indirect and inline annotations.
+            obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /PresSteps 16 0 R /Annots [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R 13 0 R 14 0 R 15 0 R 20 0 R << /Type /Annot /Subtype /Link /Rect [150 10 170 20] /A << /S /Hide /T 6 0 R /Next << /S /URI /URI (https://keep-inline.example) >> >> >>] >>"),
+            stream("", b"BT /F1 20 Tf 20 50 Td (public) Tj ET"),
+            obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+            // 6: Hit note (removed).
+            obj("<< /Type /Annot /Subtype /Text /Rect [20 140 80 180] /Contents (SECRET_NOTE) >>"),
+            // 7: Hit named widget (removed) — dead name `secret_field`.
+            obj("<< /Type /Annot /Subtype /Widget /FT /Tx /T (secret_field) /V (SECRET_VAL) /Rect [20 140 80 180] >>"),
+            // 8: Hit Movie with title (shared_movie) AND 9: surviving Movie with SAME title (shared_movie).
+            obj("<< /Type /Annot /Subtype /Movie /T (shared_movie) /Rect [20 140 80 180] >>"),
+            obj("<< /Type /Annot /Subtype /Movie /T (shared_movie) /Rect [150 150 180 180] >>"),
+            // 10: Hit Movie with unique title (SECRET_MOVIE).
+            obj("<< /Type /Annot /Subtype /Movie /T (SECRET_MOVIE) /Rect [20 140 80 180] >>"),
+            // 11: Surviving link with /SubmitForm naming both removed (7) and surviving (20) fields -> keep URL & field 20!
+            obj("<< /Type /Annot /Subtype /Link /Rect [100 10 120 30] /A << /S /SubmitForm /F (https://submit.example) /Fields [7 0 R 20 0 R] >> >>"),
+            // 12: Surviving link with /ResetForm naming ONLY removed field (7, Obj::Name /secret_field) + live /Next URI -> promote URI!
+            obj("<< /Type /Annot /Subtype /Link /Rect [100 40 120 60] /A << /S /ResetForm /Fields [/secret_field] /Next << /S /URI /URI (https://keep-next.example) >> >> >>"),
+            // 13: Surviving link playing (shared_movie) -> MUST SURVIVE because movie 9 still has that title!
+            obj("<< /Type /Annot /Subtype /Link /Rect [100 70 120 90] /A << /S /Movie /T (shared_movie) /Operation /Play >> >>"),
+            // 14: Surviving link playing unique dead movie (SECRET_MOVIE) -> MUST BE DROPPED!
+            obj("<< /Type /Annot /Subtype /Link /Rect [100 100 120 120] /A << /S /Movie /T (SECRET_MOVIE) /Operation /Play >> >>"),
+            // 15: Surviving link pointing into depth-10 /Next chain (objs 21..30) whose tail hits 6 0 R -> tail pruned, head URI kept!
+            obj("<< /Type /Annot /Subtype /Link /Rect [100 130 120 150] /A 21 0 R >>"),
+            // 16 & 17: Typed /Type /NavNode /PresSteps chain: 16 has live /NA and dead /PA; 17 has dead /PA.
+            obj("<< /Type /NavNode /NA << /S /URI /URI (https://keep-nav.example) >> /PA << /S /Rendition /AN 6 0 R /R << /S /MR /C << /D (SECRET_NAV1) >> >> >> /Next 17 0 R >>"),
+            obj("<< /Type /NavNode /PA << /S /Rendition /AN 6 0 R /R << /S /MR /C << /D (SECRET_NAV2) >> >> >> >>"),
+            // 18 & 19: Outline pointing at dead /Hide /T 6 0 R.
+            obj("<< /Type /Outlines /First 19 0 R /Last 19 0 R /Count 1 >>"),
+            obj("<< /Title (Chapter 1) /Parent 18 0 R /A << /S /Hide /T 6 0 R /Next << /S /Rendition /AN 6 0 R /R << /S /MR /C << /D (SECRET_OUTLINE) >> >> >> >> >>"),
+            // 20: Surviving widget with /AA pointing at removed 6 0 R.
+            obj("<< /Type /Annot /Subtype /Widget /FT /Tx /T (keep_field) /V (KEEP_VAL) /Rect [150 40 180 60] /AA << /K << /S /Hide /T 6 0 R >> >> >>"),
+            // 21..30: 10-deep /Next chain (past old depth-8 cap), with cyclic back-edge 29 -> 21 and dead leaf 30.
+            obj("<< /S /URI /URI (https://keep-deep.example) /Next 22 0 R >>"),
+            obj("<< /S /URI /URI (https://hop2.example) /Next 23 0 R >>"),
+            obj("<< /S /URI /URI (https://hop3.example) /Next 24 0 R >>"),
+            obj("<< /S /URI /URI (https://hop4.example) /Next 25 0 R >>"),
+            obj("<< /S /URI /URI (https://hop5.example) /Next 26 0 R >>"),
+            obj("<< /S /URI /URI (https://hop6.example) /Next 27 0 R >>"),
+            obj("<< /S /URI /URI (https://hop7.example) /Next 28 0 R >>"),
+            obj("<< /S /URI /URI (https://hop8.example) /Next 29 0 R >>"),
+            obj("<< /S /URI /URI (https://hop9.example) /Next [21 0 R 30 0 R] >>"),
+            obj("<< /S /Rendition /AN 6 0 R /R << /S /MR /C << /D (SECRET_DEEP) >> >> >>"),
+        ],
+        "",
+    );
+    let ask = Ask { terms: vec![], remove_hidden: false, ..Ask::new(vec![(0, vec![[10.0, 15.0, 90.0, 70.0]])]) };
+    let out = redact_save(&bytes, &ask).unwrap();
+    assert_eq!(leaks(&out, None), Vec::<String>::new(), "action sweep leaked SECRET");
+    let hay = scan(&out, None);
+    for keep in [
+        b"https://submit.example".as_slice(),
+        b"https://keep-next.example",
+        b"https://keep-inline.example",
+        b"https://keep-nav.example",
+        b"https://keep-deep.example",
+        b"shared_movie",
+        b"KEEP_VAL",
+    ] {
+        assert!(holds(&hay, keep), "action sweep dropped live action/target: {}", String::from_utf8_lossy(keep));
+    }
+
+    // Multi-source Ref qualification: removing obj 6 in source 1 must NOT drop source 0's link to source 0's obj 6.
+    let src0 = build(
+        &[
+            obj("<< /Type /Catalog /Pages 2 0 R >>"),
+            obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /Annots [6 0 R 7 0 R] >>"),
+            stream("", b"BT /F1 20 Tf 20 50 Td (src0) Tj ET"),
+            obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+            obj("<< /Type /Annot /Subtype /Screen /Rect [140 10 180 40] /Contents (KEEP_SRC0_SCREEN) >>"),
+            obj("<< /Type /Annot /Subtype /Link /Rect [100 10 130 40] /A << /S /Rendition /AN 6 0 R /R << /S /MR /C << /D (KEEP_SRC0_ACTION) >> >> >> >>"),
+        ],
+        "",
+    );
+    let src1 = build(
+        &[
+            obj("<< /Type /Catalog /Pages 2 0 R >>"),
+            obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /Annots [6 0 R] >>"),
+            stream("", b"BT /F1 20 Tf 20 50 Td (src1) Tj ET"),
+            obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+            obj("<< /Type /Annot /Subtype /Text /Rect [20 140 80 180] /Contents (SECRET_SRC1_OBJ6) >>"),
+        ],
+        "",
+    );
+    let mut d = edit::open(Arc::new(Bytes::Owned(src0)), None, None).unwrap();
+    let s1 = d.add_source(Arc::new(Source::open(Arc::new(Bytes::Owned(src1)), None, 1).unwrap()));
+    d.set_pages(vec![edit::Pick { source: 0, page: 0, rotate: 0 }, edit::Pick { source: s1, page: 0, rotate: 0 }], edit::AssembleOptions::default()).unwrap();
+    redact::redact(&mut d, &[(1, vec![[10.0, 15.0, 90.0, 70.0]])], &[], None, &[], false).unwrap();
+    let multi_out = d.to_bytes(&SaveOptions::default()).unwrap();
+    assert_eq!(leaks(&multi_out, None), Vec::<String>::new(), "source 1 obj 6 leaked");
+    assert!(holds(&scan(&multi_out, None), b"KEEP_SRC0_ACTION"), "source 1 obj 6 collided with source 0 obj 6 action");
+}
+
 #[test]
 fn redaction_leaves_nothing_in_any_channel() {
     let cases: &[(&str, fn())] = &[
@@ -1356,6 +1460,7 @@ fn redaction_leaves_nothing_in_any_channel() {
         ("duplicate_kids_redacts_all_areas_without_overwriting", duplicate_kids_redacts_all_areas_without_overwriting),
         ("direct_redact_is_transactional_and_records_rewrite_state", direct_redact_is_transactional_and_records_rewrite_state),
         ("annotation_closure_handles_minimal_seeds_indirect_media_and_chained_annots", annotation_closure_handles_minimal_seeds_indirect_media_and_chained_annots),
+        ("action_sweep_covers_all_owners_and_preserves_live_targets", action_sweep_covers_all_owners_and_preserves_live_targets),
     ];
     for (name, case) in cases {
         eprintln!("case: {name}");

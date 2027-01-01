@@ -2632,114 +2632,963 @@ fn purge_annots(d: &mut EditDoc, removed: &mut HashSet<Ref>) -> Result<usize> {
     Ok(n)
 }
 
-/// Actions on pages and the catalog that name a removed annotation (`/AN`, `/TA`,
-/// `/Annotation`) go with it, counted; a page's or annotation's `/AA` loses just that trigger.
-fn sweep_actions(d: &mut EditDoc, removed: &std::collections::HashSet<Ref>) -> usize {
-    let ids: std::collections::HashSet<(u32, u16)> = removed.iter().map(|r| (r.num, r.gn)).collect();
-    let mut n = 0;
-    for i in 0..d.page_count() {
-        let Some(pid) = d.page(i).ok() else { continue };
-        let Some(pd) = d.get_dict(pid) else { continue };
-        let mut updates = Vec::new();
-        if let Some(list) = pd.get(b"Annots").map(|a| d.resolve(a)).and_then(|o| o.as_array().cloned()) {
-            for a in list.iter().filter_map(|a| a.as_ref()) {
-                let Some(mut ad) = d.get_dict(a) else { continue };
-                let mut changed = false;
-                if ad.get(b"A").is_some_and(|a| action_hits(d, a, &ids, 0)) {
-                    ad.remove(b"A");
-                    n += 1;
+fn is_non_action_obj(d: &EditDoc, r: Ref) -> bool {
+    let typ = d.key(r, b"Type").map(|o| d.resolve(&o));
+    let sub = d.key(r, b"Subtype").map(|o| d.resolve(&o));
+    typ.as_ref().and_then(|o| o.as_name()).is_some_and(|t| t != b"Action" && NON_ANNOT_TYPES.contains(&t))
+        || sub.as_ref().and_then(|o| o.as_name()).is_some_and(|s| NON_ANNOT_SUBTYPES.contains(&s))
+}
+
+fn all_catalog_refs(d: &EditDoc) -> Vec<Ref> {
+    let mut out = Vec::new();
+    if let Some(r) = d.root() {
+        out.push(r);
+    }
+    for s in &d.sources {
+        let r = s.root();
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// Compact O(N) trie for qualified PDF field names (`parent.child`), avoiding quadratic string
+/// allocation on deeply nested field chains.
+#[derive(Default)]
+struct FieldNameTrie {
+    nodes: Vec<(usize, String)>,
+    intern: HashMap<(usize, String), usize>,
+}
+
+impl FieldNameTrie {
+    fn intern(&mut self, parent: usize, seg: &str) -> usize {
+        if let Some(&id) = self.intern.get(&(parent, seg.to_string())) {
+            return id;
+        }
+        let id = self.nodes.len() + 1;
+        self.nodes.push((parent, seg.to_string()));
+        self.intern.insert((parent, seg.to_string()), id);
+        id
+    }
+
+    fn name_of(&self, mut id: usize) -> String {
+        let mut parts = Vec::new();
+        while id > 0 {
+            let (par, seg) = &self.nodes[id - 1];
+            parts.push(seg.as_str());
+            id = *par;
+        }
+        parts.reverse();
+        parts.join(".")
+    }
+}
+
+fn field_name_id(d: &EditDoc, trie: &mut FieldNameTrie, ids: &mut HashMap<Ref, usize>, r: Option<Ref>) -> usize {
+    let (mut path, mut seen, mut id, mut cur) = (Vec::new(), HashSet::new(), 0usize, r);
+    while let Some(node) = cur.filter(|n| seen.insert(*n)) {
+        if let Some(&known) = ids.get(&node) {
+            id = known;
+            break;
+        }
+        if is_non_action_obj(d, node) {
+            break;
+        }
+        path.push(node);
+        cur = d.key(node, b"Parent").and_then(|o| resolve_ref(d, &o));
+    }
+    for node in path.into_iter().rev() {
+        if let Some(Obj::Str(t)) = d.key(node, b"T").map(|o| d.resolve(&o)) {
+            let seg = crate::util::decode_text(&t);
+            if !seg.is_empty() {
+                id = trie.intern(id, &seg);
+            }
+        }
+        ids.insert(node, id);
+    }
+    id
+}
+
+#[derive(Clone)]
+enum ActionEdit {
+    Unchanged,
+    MutatedInPlace,
+    Dropped,
+    Replaced(Obj),
+}
+
+#[derive(Clone)]
+enum ArrayEdit {
+    Unchanged,
+    Emptied,
+    Filtered(Vec<Obj>),
+}
+
+#[derive(Clone)]
+enum AaEdit {
+    Unchanged,
+    Mutated { count: usize },
+    Dropped { count: usize },
+    Replaced { obj: Obj, count: usize },
+}
+
+struct ActionSweeper<'a> {
+    removed: &'a HashSet<Ref>,
+    dead_names: HashSet<String>,
+    dead_movies: HashSet<String>,
+    memo: HashMap<Ref, ActionEdit>,
+    aa_cache: HashMap<Ref, AaEdit>,
+    array_cache: HashMap<Ref, ArrayEdit>,
+}
+
+impl<'a> ActionSweeper<'a> {
+    fn new(d: &EditDoc, removed: &'a HashSet<Ref>, cats: &[Ref]) -> Self {
+        let mut dead_names = HashSet::new();
+        let mut dead_movies = HashSet::new();
+        let mut removed_named: Vec<Ref> = Vec::new();
+        for &r in removed {
+            if is_non_action_obj(d, r) {
+                continue;
+            }
+            if d.key(r, b"T").is_some() {
+                let sub = d.key(r, b"Subtype").map(|o| d.resolve(&o));
+                match sub.as_ref().and_then(|o| o.as_name()) {
+                    Some(b"Movie") => {
+                        if let Some(Obj::Str(t)) = d.key(r, b"T").map(|o| d.resolve(&o)) {
+                            let s = crate::util::decode_text(&t);
+                            if !s.is_empty() {
+                                dead_movies.insert(s);
+                            }
+                        }
+                    }
+                    Some(b"Widget") => removed_named.push(r),
+                    _ if d.key(r, b"FT").is_some() || d.key(r, b"Kids").is_some() => removed_named.push(r),
+                    _ => {}
+                }
+            }
+        }
+        if !removed_named.is_empty() || !dead_movies.is_empty() {
+            let mut trie = FieldNameTrie::default();
+            let mut ids = HashMap::new();
+            let mut dead_ids: HashSet<usize> = removed_named
+                .iter()
+                .map(|&r| field_name_id(d, &mut trie, &mut ids, Some(r)))
+                .filter(|&id| id > 0)
+                .collect();
+            let mut seen_pages = HashSet::new();
+            let mut seen_holders = HashSet::new();
+            for i in 0..d.page_count() {
+                let Ok(pid) = d.page(i) else { continue };
+                if !seen_pages.insert(pid) {
+                    continue;
+                }
+                let (holder, list) = super::annots::annots_on(d, pid);
+                let hkey = holder.unwrap_or(pid);
+                if list.is_empty() || !seen_holders.insert(hkey) {
+                    continue;
+                }
+                for item in &list {
+                    if let Some(r) = resolve_ref(d, item) {
+                        if removed.contains(&r) || is_non_action_obj(d, r) {
+                            continue;
+                        }
+                        if !dead_movies.is_empty()
+                            && d.key(r, b"Subtype").and_then(|o| d.resolve(&o).as_name().map(|n| n == b"Movie")) == Some(true)
+                            && let Some(Obj::Str(t)) = d.key(r, b"T").map(|o| d.resolve(&o))
+                        {
+                            dead_movies.remove(&crate::util::decode_text(&t));
+                        }
+                        if !dead_ids.is_empty() && d.key(r, b"T").is_some() {
+                            dead_ids.remove(&field_name_id(d, &mut trie, &mut ids, Some(r)));
+                        }
+                    } else if let Obj::Dict(ad) = item {
+                        if !dead_movies.is_empty()
+                            && is_subtype(d, ad, b"Movie")
+                            && let Some(Obj::Str(t)) = ad.get(b"T").map(|o| d.resolve(o))
+                        {
+                            dead_movies.remove(&crate::util::decode_text(&t));
+                        }
+                        if !dead_ids.is_empty()
+                            && let Some(Obj::Str(t)) = ad.get(b"T").map(|o| d.resolve(o))
+                        {
+                            let seg = crate::util::decode_text(&t);
+                            if !seg.is_empty() {
+                                let par = ad.get(b"Parent").and_then(|o| resolve_ref(d, o));
+                                let pid_id = field_name_id(d, &mut trie, &mut ids, par);
+                                let full_id = trie.intern(pid_id, &seg);
+                                dead_ids.remove(&full_id);
+                            }
+                        }
+                    }
+                }
+            }
+            if !dead_ids.is_empty() {
+                let whole = d.st.pages.is_none() && d.sources.len() <= 1;
+                if whole {
+                    let mut stack: Vec<Ref> = Vec::new();
+                    let mut seen_f = HashSet::new();
+                    for &cr in cats {
+                        let Some(af) = d.get_dict(cr).and_then(|c| d.dget(&c, b"AcroForm")).and_then(|o| o.as_dict().cloned()) else { continue };
+                        if let Some(Obj::Array(fields)) = af.get(b"Fields").map(|f| d.resolve(f)) {
+                            for o in fields {
+                                if let Some(r) = resolve_ref(d, &o) {
+                                    stack.push(r);
+                                }
+                            }
+                        }
+                    }
+                    while let Some(r) = stack.pop() {
+                        if !seen_f.insert(r) || removed.contains(&r) || is_non_action_obj(d, r) {
+                            continue;
+                        }
+                        if d.key(r, b"T").is_some() {
+                            dead_ids.remove(&field_name_id(d, &mut trie, &mut ids, Some(r)));
+                        }
+                        if let Some(Obj::Array(kids)) = d.key(r, b"Kids").map(|k| d.resolve(&k)) {
+                            for k in kids {
+                                if let Some(kr) = resolve_ref(d, &k) {
+                                    stack.push(kr);
+                                }
+                            }
+                        }
+                    }
+                }
+                for id in dead_ids {
+                    dead_names.insert(trie.name_of(id));
+                }
+            }
+        }
+        Self {
+            removed,
+            dead_names,
+            dead_movies,
+            memo: HashMap::new(),
+            aa_cache: HashMap::new(),
+            array_cache: HashMap::new(),
+        }
+    }
+
+    fn target_name_dead(&self, d: &EditDoc, o: &Obj) -> bool {
+        if self.dead_names.is_empty() {
+            return false;
+        }
+        match d.resolve(o) {
+            Obj::Str(s) => self.dead_names.contains(&crate::util::decode_text(&s)),
+            Obj::Name(n) => self.dead_names.contains(String::from_utf8_lossy(&n).as_ref()),
+            _ => false,
+        }
+    }
+
+    fn target_item_dead(&self, d: &EditDoc, o: &Obj) -> bool {
+        resolve_ref(d, o).is_some_and(|r| self.removed.contains(&r)) || self.target_name_dead(d, o)
+    }
+
+    fn filter_target_array(&mut self, d: &EditDoc, arr_obj: &Obj) -> ArrayEdit {
+        if let Some(ar) = resolve_ref(d, arr_obj) {
+            if let Some(cached) = self.array_cache.get(&ar) {
+                return cached.clone();
+            }
+            let res = self.filter_array_inner(d, arr_obj);
+            self.array_cache.insert(ar, res.clone());
+            return res;
+        }
+        self.filter_array_inner(d, arr_obj)
+    }
+
+    fn filter_array_inner(&self, d: &EditDoc, arr_obj: &Obj) -> ArrayEdit {
+        let Obj::Array(items) = d.resolve(arr_obj) else { return ArrayEdit::Unchanged };
+        if items.is_empty() {
+            return ArrayEdit::Unchanged;
+        }
+        let mut kept = Vec::with_capacity(items.len());
+        let mut dropped = false;
+        for item in items {
+            if self.target_item_dead(d, &item) {
+                dropped = true;
+            } else {
+                kept.push(item);
+            }
+        }
+        if !dropped {
+            ArrayEdit::Unchanged
+        } else if kept.is_empty() {
+            ArrayEdit::Emptied
+        } else {
+            ArrayEdit::Filtered(kept)
+        }
+    }
+
+    /// Check whether an action dictionary itself (ignoring `/Next`) must be dropped or modified.
+    fn eval_self(&mut self, d: &EditDoc, ad: &Dict) -> (bool, Option<Dict>) {
+        for k in [b"AN".as_slice(), b"TA", b"Annotation"] {
+            if let Some(v) = ad.get(k)
+                && resolve_ref(d, v).is_some_and(|r| self.removed.contains(&r))
+            {
+                return (true, None);
+            }
+        }
+        let subtype = ad.get(b"S").map(|o| d.resolve(o));
+        match subtype.as_ref().and_then(|o| o.as_name()) {
+            Some(b"Movie") => {
+                if !self.dead_movies.is_empty()
+                    && let Some(Obj::Str(t)) = ad.get(b"T").map(|o| d.resolve(o))
+                    && self.dead_movies.contains(&crate::util::decode_text(&t))
+                {
+                    if ad.has(b"Annotation") {
+                        let mut out = ad.clone();
+                        out.remove(b"T");
+                        return (false, Some(out));
+                    }
+                    return (true, None);
+                }
+            }
+            Some(b"Hide") => {
+                if let Some(t) = ad.get(b"T") {
+                    if matches!(d.resolve(t), Obj::Array(_)) {
+                        match self.filter_target_array(d, t) {
+                            ArrayEdit::Unchanged => {}
+                            ArrayEdit::Emptied => return (true, None),
+                            ArrayEdit::Filtered(kept) => {
+                                let mut out = ad.clone();
+                                out.set("T", Obj::Array(kept));
+                                return (false, Some(out));
+                            }
+                        }
+                    } else if self.target_item_dead(d, t) {
+                        return (true, None);
+                    }
+                }
+            }
+            Some(b"ResetForm" | b"SubmitForm" | b"ImportData") => {
+                if let Some(f) = ad.get(b"Fields") {
+                    match self.filter_target_array(d, f) {
+                        ArrayEdit::Unchanged => {}
+                        ArrayEdit::Emptied => {
+                            let flags = ad.get(b"Flags").map(|o| d.resolve(o)).and_then(|o| o.as_f64()).unwrap_or(0.0) as i64;
+                            if flags & 1 == 0 {
+                                return (true, None);
+                            }
+                            let mut out = ad.clone();
+                            out.remove(b"Fields");
+                            return (false, Some(out));
+                        }
+                        ArrayEdit::Filtered(kept) => {
+                            let mut out = ad.clone();
+                            out.set("Fields", Obj::Array(kept));
+                            return (false, Some(out));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        (false, None)
+    }
+
+    fn self_dead_ref(&mut self, d: &EditDoc, r: Ref) -> bool {
+        if is_non_action_obj(d, r) {
+            return false;
+        }
+        let Some(ad) = d.get_dict(r) else { return false };
+        self.eval_self(d, &ad).0
+    }
+
+    /// Collect indirect `/Next` refs reachable from `o` (deduplicating indirect `/Next` arrays).
+    fn push_next_refs(d: &EditDoc, o: &Obj, out: &mut Vec<Ref>, seen_arrs: &mut HashSet<Ref>, depth: usize) {
+        if depth >= 32 {
+            return;
+        }
+        if let Some(r) = resolve_ref(d, o) {
+            if let Some(Obj::Array(arr)) = d.get(r) {
+                if seen_arrs.insert(r) {
+                    for el in arr {
+                        Self::push_next_refs(d, &el, out, seen_arrs, depth + 1);
+                    }
+                }
+            } else {
+                out.push(r);
+            }
+            return;
+        }
+        match o {
+            Obj::Array(arr) => {
+                for el in arr {
+                    Self::push_next_refs(d, el, out, seen_arrs, depth + 1);
+                }
+            }
+            Obj::Dict(ad) => {
+                if let Some(next) = ad.get(b"Next") {
+                    Self::push_next_refs(d, next, out, seen_arrs, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Evaluate every indirect action reachable from `root` in iterative post-order, populating `self.memo`.
+    fn ensure_evaluated(&mut self, d: &mut EditDoc, root: &Obj) {
+        enum Frame {
+            Visit(Ref),
+            Post(Ref),
+        }
+        let mut seeds = Vec::new();
+        let mut seen_arrs = HashSet::new();
+        Self::push_next_refs(d, root, &mut seeds, &mut seen_arrs, 0);
+        let mut work: Vec<Frame> = seeds.into_iter().map(Frame::Visit).collect();
+        let mut expanded: HashSet<Ref> = HashSet::new();
+        while let Some(frame) = work.pop() {
+            match frame {
+                Frame::Visit(r) => {
+                    if self.memo.contains_key(&r) || !expanded.insert(r) {
+                        continue;
+                    }
+                    if is_non_action_obj(d, r) {
+                        self.memo.insert(r, ActionEdit::Unchanged);
+                        continue;
+                    }
+                    work.push(Frame::Post(r));
+                    if let Some(next) = d.key(r, b"Next") {
+                        let mut kids = Vec::new();
+                        Self::push_next_refs(d, &next, &mut kids, &mut seen_arrs, 0);
+                        for kr in kids {
+                            if !self.memo.contains_key(&kr) && !expanded.contains(&kr) {
+                                work.push(Frame::Visit(kr));
+                            }
+                        }
+                    }
+                }
+                Frame::Post(r) => {
+                    if self.memo.contains_key(&r) {
+                        continue;
+                    }
+                    let Some(ad) = d.get_dict(r) else {
+                        self.memo.insert(r, ActionEdit::Unchanged);
+                        continue;
+                    };
+                    let edit = self.rewrite_dict(d, ad, Some(r), 0);
+                    self.memo.insert(r, edit);
+                }
+            }
+        }
+    }
+
+    fn promote_next(next: Obj) -> ActionEdit {
+        match next {
+            Obj::Array(mut arr) => match arr.len() {
+                0 => ActionEdit::Dropped,
+                1 => ActionEdit::Replaced(arr.remove(0)),
+                _ => {
+                    let mut stub = Dict::new();
+                    stub.set("S", Obj::name(b"Hide"));
+                    stub.set("T", Obj::Array(Vec::new()));
+                    stub.set("Next", Obj::Array(arr));
+                    ActionEdit::Replaced(Obj::Dict(stub))
+                }
+            },
+            other => ActionEdit::Replaced(other),
+        }
+    }
+
+    fn rewrite_next(&mut self, d: &mut EditDoc, next: &Obj, depth: usize) -> ActionEdit {
+        if depth >= 32 {
+            return ActionEdit::Unchanged;
+        }
+        if let Some(r) = resolve_ref(d, next) {
+            if let Some(Obj::Array(arr)) = d.get(r) {
+                return self.rewrite_next_array(d, &arr, depth + 1);
+            }
+            return self.lookup_indirect(d, r);
+        }
+        match next {
+            Obj::Array(arr) => self.rewrite_next_array(d, arr, depth + 1),
+            Obj::Dict(ad) => self.rewrite_dict(d, ad.clone(), None, depth + 1),
+            _ => ActionEdit::Unchanged,
+        }
+    }
+
+    fn rewrite_next_array(&mut self, d: &mut EditDoc, arr: &[Obj], depth: usize) -> ActionEdit {
+        let mut out = Vec::with_capacity(arr.len());
+        let mut changed = false;
+        let mut mutated = false;
+        for el in arr {
+            match self.rewrite_next(d, el, depth) {
+                ActionEdit::Unchanged => out.push(el.clone()),
+                ActionEdit::MutatedInPlace => {
+                    mutated = true;
+                    out.push(el.clone());
+                }
+                ActionEdit::Dropped => changed = true,
+                ActionEdit::Replaced(rep) => {
+                    changed = true;
+                    out.push(rep);
+                }
+            }
+        }
+        if !changed {
+            if mutated { ActionEdit::MutatedInPlace } else { ActionEdit::Unchanged }
+        } else if out.is_empty() {
+            ActionEdit::Dropped
+        } else if out.len() == 1 {
+            ActionEdit::Replaced(out.remove(0))
+        } else {
+            ActionEdit::Replaced(Obj::Array(out))
+        }
+    }
+
+    fn lookup_indirect(&mut self, d: &EditDoc, r: Ref) -> ActionEdit {
+        if let Some(ed) = self.memo.get(&r) {
+            return ed.clone();
+        }
+        // Back-edge inside a cycle: drop if the target itself directly hits a removed annotation.
+        if self.self_dead_ref(d, r) {
+            ActionEdit::Dropped
+        } else {
+            ActionEdit::Unchanged
+        }
+    }
+
+    fn rewrite_dict(&mut self, d: &mut EditDoc, ad: Dict, self_ref: Option<Ref>, depth: usize) -> ActionEdit {
+        let (self_dead, edited) = self.eval_self(d, &ad);
+        let self_changed = edited.is_some();
+        let mut out = edited.unwrap_or(ad);
+        let next_raw = out.get(b"Next").cloned();
+        let next_edit = next_raw.as_ref().map(|n| self.rewrite_next(d, n, depth));
+
+        if self_dead {
+            return match (next_raw, next_edit) {
+                (Some(orig), Some(ActionEdit::Unchanged | ActionEdit::MutatedInPlace)) => Self::promote_next(orig),
+                (_, Some(ActionEdit::Replaced(rep))) => Self::promote_next(rep),
+                _ => ActionEdit::Dropped,
+            };
+        }
+
+        let mut changed = self_changed;
+        let mut mutated = false;
+        if let Some(ne) = next_edit {
+            match ne {
+                ActionEdit::Unchanged => {}
+                ActionEdit::MutatedInPlace => mutated = true,
+                ActionEdit::Dropped => {
+                    out.remove(b"Next");
                     changed = true;
                 }
-                if let Some(Obj::Dict(aa)) = ad.get(b"AA").map(|x| d.resolve(x)) {
-                    let (kept, k) = prune_aa(d, &aa, &ids);
-                    if k > 0 {
-                        ad.set("AA", Obj::Dict(kept));
-                        n += k;
-                        changed = true;
+                ActionEdit::Replaced(rep) => {
+                    out.set("Next", rep);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return if mutated { ActionEdit::MutatedInPlace } else { ActionEdit::Unchanged };
+        }
+        if let Some(r) = self_ref {
+            d.set(r, Obj::Dict(out));
+            ActionEdit::MutatedInPlace
+        } else {
+            ActionEdit::Replaced(Obj::Dict(out))
+        }
+    }
+
+    fn sweep_obj(&mut self, d: &mut EditDoc, o: &Obj) -> ActionEdit {
+        self.ensure_evaluated(d, o);
+        if let Some(r) = resolve_ref(d, o) {
+            self.memo.get(&r).cloned().unwrap_or(ActionEdit::Unchanged)
+        } else if let Obj::Dict(ad) = o {
+            self.rewrite_dict(d, ad.clone(), None, 0)
+        } else {
+            ActionEdit::Unchanged
+        }
+    }
+
+    fn sweep_action_key(&mut self, d: &mut EditDoc, owner: &mut Dict, key: &[u8]) -> (bool, usize) {
+        let Some(orig) = owner.get(key).cloned() else { return (false, 0) };
+        match self.sweep_obj(d, &orig) {
+            ActionEdit::Unchanged => (false, 0),
+            ActionEdit::MutatedInPlace => (false, 1),
+            ActionEdit::Dropped => {
+                owner.remove(key);
+                (true, 1)
+            }
+            ActionEdit::Replaced(rep) => {
+                owner.set(key, rep);
+                (true, 1)
+            }
+        }
+    }
+
+    fn eval_aa_dict(&mut self, d: &mut EditDoc, aa: &Dict, aa_ref: Option<Ref>) -> AaEdit {
+        let mut kept: Vec<(Vec<u8>, Obj)> = Vec::with_capacity(aa.0.len());
+        let mut changed = false;
+        let mut count = 0usize;
+        for (k, v) in &aa.0 {
+            match self.sweep_obj(d, v) {
+                ActionEdit::Unchanged => kept.push((k.clone(), v.clone())),
+                ActionEdit::MutatedInPlace => {
+                    count += 1;
+                    kept.push((k.clone(), v.clone()));
+                }
+                ActionEdit::Dropped => {
+                    changed = true;
+                    count += 1;
+                }
+                ActionEdit::Replaced(rep) => {
+                    changed = true;
+                    count += 1;
+                    kept.push((k.clone(), rep));
+                }
+            }
+        }
+        if !changed {
+            return if count > 0 { AaEdit::Mutated { count } } else { AaEdit::Unchanged };
+        }
+        if kept.is_empty() {
+            return AaEdit::Dropped { count };
+        }
+        let dict = Dict(kept);
+        let obj = if aa_ref.is_some() {
+            Obj::Ref(d.add(Obj::Dict(dict)))
+        } else {
+            Obj::Dict(dict)
+        };
+        AaEdit::Replaced { obj, count }
+    }
+
+    fn sweep_aa_key(&mut self, d: &mut EditDoc, owner: &mut Dict) -> (bool, usize) {
+        let Some(aa_raw) = owner.get(b"AA").cloned() else { return (false, 0) };
+        let edit = if let Some(ar) = resolve_ref(d, &aa_raw) {
+            if let Some(cached) = self.aa_cache.get(&ar) {
+                cached.clone()
+            } else {
+                let res = if is_non_action_obj(d, ar) {
+                    AaEdit::Unchanged
+                } else if let Some(aa) = d.get_dict(ar) {
+                    self.eval_aa_dict(d, &aa, Some(ar))
+                } else {
+                    AaEdit::Unchanged
+                };
+                self.aa_cache.insert(ar, res.clone());
+                res
+            }
+        } else if let Obj::Dict(aa) = &aa_raw {
+            self.eval_aa_dict(d, aa, None)
+        } else {
+            AaEdit::Unchanged
+        };
+        match edit {
+            AaEdit::Unchanged => (false, 0),
+            AaEdit::Mutated { count } => (false, count),
+            AaEdit::Dropped { count } => {
+                owner.remove(b"AA");
+                (true, count)
+            }
+            AaEdit::Replaced { obj, count } => {
+                owner.set("AA", obj);
+                (true, count)
+            }
+        }
+    }
+
+    fn sweep_pres_steps(&mut self, d: &mut EditDoc, pd: &mut Dict) -> (bool, usize) {
+        let Some(root_raw) = pd.get(b"PresSteps").cloned() else { return (false, 0) };
+        let mut n = 0usize;
+        if let Some(start) = resolve_ref(d, &root_raw) {
+            let mut work = vec![start];
+            let mut seen = HashSet::new();
+            while let Some(r) = work.pop() {
+                if !seen.insert(r) || is_non_action_obj(d, r) {
+                    continue;
+                }
+                let Some(mut nav) = d.get_dict(r) else { continue };
+                let mut changed = false;
+                for k in [b"NA".as_slice(), b"PA"] {
+                    let (ch, c) = self.sweep_action_key(d, &mut nav, k);
+                    changed |= ch;
+                    n += c;
+                }
+                for link in [b"Next".as_slice(), b"Prev"] {
+                    if let Some(nr) = nav.get(link).and_then(|o| resolve_ref(d, o)) {
+                        work.push(nr);
                     }
                 }
                 if changed {
-                    updates.push((a, Obj::Dict(ad)));
+                    d.set(r, Obj::Dict(nav));
+                }
+            }
+            return (false, n);
+        }
+        if let Obj::Dict(mut nav) = root_raw {
+            let mut changed = false;
+            for k in [b"NA".as_slice(), b"PA"] {
+                let (ch, c) = self.sweep_action_key(d, &mut nav, k);
+                changed |= ch;
+                n += c;
+            }
+            if changed {
+                pd.set("PresSteps", Obj::Dict(nav));
+            }
+            return (changed, n);
+        }
+        (false, 0)
+    }
+
+    fn sweep_inline_field(&mut self, d: &mut EditDoc, fd: &mut Dict, stack: &mut Vec<Ref>, depth: usize) -> (bool, usize) {
+        if depth >= 32 {
+            return (false, 0);
+        }
+        let (c1, n1) = self.sweep_action_key(d, fd, b"A");
+        let (c2, n2) = self.sweep_aa_key(d, fd);
+        let mut changed = c1 || c2;
+        let mut n = n1 + n2;
+        if let Some(Obj::Array(mut kids)) = fd.get(b"Kids").map(|k| d.resolve(k)) {
+            let mut kids_changed = false;
+            for item in &mut kids {
+                if let Some(kr) = resolve_ref(d, item) {
+                    stack.push(kr);
+                } else if let Obj::Dict(sub) = item {
+                    let (ch, cnt) = self.sweep_inline_field(d, sub, stack, depth + 1);
+                    kids_changed |= ch;
+                    n += cnt;
+                }
+            }
+            if kids_changed {
+                fd.set("Kids", Obj::Array(kids));
+                changed = true;
+            }
+        }
+        (changed, n)
+    }
+}
+
+/// Actions across pages, annotations, `/PresSteps` navigation nodes, catalogs, outlines, form
+/// fields, and `/Names /JavaScript` that target a removed annotation are pruned in O(V + E) while
+/// preserving surviving targets and live `/Next` chains.
+fn sweep_actions(d: &mut EditDoc, removed: &std::collections::HashSet<Ref>) -> usize {
+    if removed.is_empty() {
+        return 0;
+    }
+    let cats = all_catalog_refs(d);
+    let mut sw = ActionSweeper::new(d, removed, &cats);
+    let mut n = 0usize;
+
+    // Collect page `/Contents` refs so inline `/Annots` updates never mutate a shared `/Contents` array.
+    let mut content_refs: HashSet<Ref> = HashSet::new();
+    let mut pages: Vec<Ref> = Vec::with_capacity(d.page_count());
+    let mut seen_pages: HashSet<Ref> = HashSet::new();
+    for i in 0..d.page_count() {
+        let Ok(pid) = d.page(i) else { continue };
+        if !seen_pages.insert(pid) {
+            continue;
+        }
+        pages.push(pid);
+        if let Some(cr) = d.key(pid, b"Contents").and_then(|o| resolve_ref(d, &o)) {
+            content_refs.insert(cr);
+        }
+    }
+
+    // 1. Page annotations (indirect and inline) + page `/OpenAction`, `/AA`, `/PresSteps`.
+    let mut seen_annots: HashSet<Ref> = HashSet::new();
+    let mut seen_holders: HashSet<Ref> = HashSet::new();
+    for &pid in &pages {
+        let (holder, mut list) = super::annots::annots_on(d, pid);
+        let hkey = holder.unwrap_or(pid);
+        if !list.is_empty() && seen_holders.insert(hkey) {
+            let mut list_changed = false;
+            for item in &mut list {
+                if let Some(a) = resolve_ref(d, item) {
+                    if !seen_annots.insert(a) || is_non_action_obj(d, a) {
+                        continue;
+                    }
+                    if d.key(a, b"A").is_none() && d.key(a, b"AA").is_none() {
+                        continue;
+                    }
+                    let Some(mut ad) = d.get_dict(a) else { continue };
+                    let (c1, n1) = sw.sweep_action_key(d, &mut ad, b"A");
+                    let (c2, n2) = sw.sweep_aa_key(d, &mut ad);
+                    n += n1 + n2;
+                    if c1 || c2 {
+                        d.set(a, Obj::Dict(ad));
+                    }
+                } else if let Obj::Dict(ad) = item {
+                    let (c1, n1) = sw.sweep_action_key(d, ad, b"A");
+                    let (c2, n2) = sw.sweep_aa_key(d, ad);
+                    n += n1 + n2;
+                    list_changed |= c1 || c2;
+                }
+            }
+            if list_changed {
+                let safe_holder = holder.filter(|h| !content_refs.contains(h));
+                let _ = super::annots::set_annots_on(d, pid, safe_holder, list);
+            }
+        }
+        if d.key(pid, b"OpenAction").is_some() || d.key(pid, b"AA").is_some() || d.key(pid, b"PresSteps").is_some() {
+            let Some(mut pd) = d.get_dict(pid) else { continue };
+            let (c1, n1) = sw.sweep_action_key(d, &mut pd, b"OpenAction");
+            let (c2, n2) = sw.sweep_aa_key(d, &mut pd);
+            let (c3, n3) = sw.sweep_pres_steps(d, &mut pd);
+            n += n1 + n2 + n3;
+            if c1 || c2 || c3 {
+                d.set(pid, Obj::Dict(pd));
+            }
+        }
+    }
+
+    // 2. All source catalogs: `/OpenAction`, `/AA`, `/Outlines`, `/AcroForm` (`/AA` & `/Fields`), `/Names /JavaScript`.
+    let mut seen_outlines: HashSet<Ref> = HashSet::new();
+    let mut seen_fields: HashSet<Ref> = HashSet::new();
+    let mut seen_af: HashSet<Ref> = HashSet::new();
+    for &cat_ref in &cats {
+        let Some(mut cat) = d.get_dict(cat_ref) else { continue };
+        let mut cat_changed = false;
+        let (c1, n1) = sw.sweep_action_key(d, &mut cat, b"OpenAction");
+        let (c2, n2) = sw.sweep_aa_key(d, &mut cat);
+        n += n1 + n2;
+        cat_changed |= c1 || c2;
+
+        // Outlines.
+        if let Some(first) = cat
+            .get(b"Outlines")
+            .and_then(|o| d.resolve(o).as_dict().cloned())
+            .and_then(|ol| ol.get(b"First").and_then(|f| resolve_ref(d, f)))
+        {
+            let mut work = vec![first];
+            while let Some(r) = work.pop() {
+                if !seen_outlines.insert(r) || is_non_action_obj(d, r) {
+                    continue;
+                }
+                if let Some(next) = d.key(r, b"Next").and_then(|o| resolve_ref(d, &o)) {
+                    work.push(next);
+                }
+                if let Some(child) = d.key(r, b"First").and_then(|o| resolve_ref(d, &o)) {
+                    work.push(child);
+                }
+                if d.key(r, b"A").is_some()
+                    && let Some(mut item) = d.get_dict(r)
+                {
+                    let (ch, cnt) = sw.sweep_action_key(d, &mut item, b"A");
+                    n += cnt;
+                    if ch {
+                        d.set(r, Obj::Dict(item));
+                    }
                 }
             }
         }
-        for (r, o) in updates {
-            d.set(r, o);
-        }
-        let mut pd = d.get_dict(pid).unwrap_or_default();
-        let mut changed = false;
-        if pd.get(b"OpenAction").is_some_and(|a| action_hits(d, a, &ids, 0)) {
-            pd.remove(b"OpenAction");
-            n += 1;
-            changed = true;
-        }
-        if let Some(Obj::Dict(aa)) = pd.get(b"AA").map(|x| d.resolve(x)) {
-            let (kept, k) = prune_aa(d, &aa, &ids);
-            if k > 0 {
-                pd.set("AA", Obj::Dict(kept));
-                n += k;
-                changed = true;
+
+        // AcroForm `/AA` and `/Fields` (skipping widgets already swept via page `/Annots`).
+        if let Some(af_obj) = cat.get(b"AcroForm").cloned() {
+            let af_ref = resolve_ref(d, &af_obj);
+            let skip_af = af_ref.is_some_and(|ar| !seen_af.insert(ar));
+            if !skip_af && let Some(mut af) = d.resolve(&af_obj).as_dict().cloned() {
+                let (mut af_changed, cnt) = sw.sweep_aa_key(d, &mut af);
+                n += cnt;
+                let mut fstack: Vec<Ref> = Vec::new();
+                if let Some(Obj::Array(mut fields)) = af.get(b"Fields").map(|f| d.resolve(f)) {
+                    let mut fields_changed = false;
+                    for item in &mut fields {
+                        if let Some(r) = resolve_ref(d, item) {
+                            fstack.push(r);
+                        } else if let Obj::Dict(fd) = item {
+                            let (ch, c) = sw.sweep_inline_field(d, fd, &mut fstack, 0);
+                            fields_changed |= ch;
+                            n += c;
+                        }
+                    }
+                    if fields_changed {
+                        af.set("Fields", Obj::Array(fields));
+                        af_changed = true;
+                    }
+                }
+                if af_changed {
+                    if let Some(ar) = af_ref
+                        && !is_non_action_obj(d, ar)
+                    {
+                        d.set(ar, Obj::Dict(af));
+                    } else {
+                        cat.set("AcroForm", Obj::Dict(af));
+                        cat_changed = true;
+                    }
+                }
+                while let Some(r) = fstack.pop() {
+                    if !seen_fields.insert(r) || is_non_action_obj(d, r) {
+                        continue;
+                    }
+                    if let Some(Obj::Array(kids)) = d.key(r, b"Kids").map(|k| d.resolve(&k)) {
+                        for k in &kids {
+                            if let Some(kr) = resolve_ref(d, k) {
+                                fstack.push(kr);
+                            }
+                        }
+                    }
+                    if seen_annots.contains(&r) {
+                        continue;
+                    }
+                    if d.key(r, b"A").is_none() && d.key(r, b"AA").is_none() && d.key(r, b"Kids").is_none() {
+                        continue;
+                    }
+                    let Some(mut fd) = d.get_dict(r) else { continue };
+                    let (ch, cnt) = sw.sweep_inline_field(d, &mut fd, &mut fstack, 0);
+                    n += cnt;
+                    if ch {
+                        d.set(r, Obj::Dict(fd));
+                    }
+                }
             }
         }
-        if changed {
-            d.set(pid, Obj::Dict(pd));
-        }
-    }
-    if let Some(root) = d.root()
-        && let Some(mut cat) = d.get_dict(root)
-    {
-        let mut changed = false;
-        if cat.get(b"OpenAction").is_some_and(|a| action_hits(d, a, &ids, 0)) {
-            cat.remove(b"OpenAction");
-            n += 1;
-            changed = true;
-        }
-        if let Some(Obj::Dict(aa)) = cat.get(b"AA").map(|x| d.resolve(x)) {
-            let (kept, k) = prune_aa(d, &aa, &ids);
-            if k > 0 {
-                cat.set("AA", Obj::Dict(kept));
-                n += k;
-                changed = true;
+
+        // `/Names /JavaScript` name tree.
+        if let Some(js_tree) = cat
+            .get(b"Names")
+            .and_then(|o| d.resolve(o).as_dict().cloned())
+            .and_then(|names| names.get(b"JavaScript").cloned())
+        {
+            let entries = crate::pdf::names::walk_edit(d, &js_tree);
+            if !entries.is_empty() {
+                let mut kept: Vec<(Vec<u8>, Obj)> = Vec::with_capacity(entries.len());
+                let mut js_changed = false;
+                for (k, v) in entries {
+                    match sw.sweep_obj(d, &v) {
+                        ActionEdit::Unchanged => kept.push((k, v)),
+                        ActionEdit::MutatedInPlace => {
+                            n += 1;
+                            kept.push((k, v));
+                        }
+                        ActionEdit::Dropped => {
+                            js_changed = true;
+                            n += 1;
+                        }
+                        ActionEdit::Replaced(rep) => {
+                            js_changed = true;
+                            n += 1;
+                            kept.push((k, rep));
+                        }
+                    }
+                }
+                if js_changed {
+                    let mut used_keys: HashSet<Vec<u8>> = HashSet::with_capacity(kept.len());
+                    let mut next_suffix: HashMap<Vec<u8>, usize> = HashMap::new();
+                    for (k, _) in &mut kept {
+                        if !used_keys.insert(k.clone()) {
+                            let i = next_suffix.entry(k.clone()).or_insert(2);
+                            loop {
+                                let cand = [k.as_slice(), format!(" ({i})").as_bytes()].concat();
+                                *i += 1;
+                                if used_keys.insert(cand.clone()) {
+                                    *k = cand;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    crate::edit::put_names_child(d, &mut cat, b"JavaScript", kept);
+                    cat_changed = true;
+                }
             }
         }
-        if changed {
-            d.set(root, Obj::Dict(cat));
+
+        if cat_changed {
+            d.set(cat_ref, Obj::Dict(cat));
         }
     }
     n
-}
-
-fn prune_aa(d: &EditDoc, aa: &Dict, ids: &std::collections::HashSet<(u32, u16)>) -> (Dict, usize) {
-    let mut out = aa.clone();
-    let mut n = 0;
-    let keys: Vec<Vec<u8>> = aa.0.iter().map(|(k, _)| k.clone()).collect();
-    for k in keys {
-        if aa.get(&k).is_some_and(|a| action_hits(d, a, ids, 0)) {
-            out.remove(&k);
-            n += 1;
-        }
-    }
-    (out, n)
-}
-
-/// Whether an action names a removed annotation, directly or along its `/Next` chain.
-fn action_hits(d: &EditDoc, o: &Obj, ids: &std::collections::HashSet<(u32, u16)>, depth: usize) -> bool {
-    if depth > 8 {
-        return false;
-    }
-    let Some(a) = d.resolve(o).as_dict().cloned() else { return false };
-    for k in [b"AN".as_slice(), b"TA", b"Annotation"] {
-        if let Some(Obj::Ref(r)) = a.get(k)
-            && ids.contains(&(r.num, r.gn))
-        {
-            return true;
-        }
-    }
-    match a.get(b"Next") {
-        Some(Obj::Ref(_) | Obj::Dict(_)) => a.get(b"Next").is_some_and(|n| action_hits(d, n, ids, depth + 1)),
-        Some(Obj::Array(arr)) => arr.iter().any(|n| action_hits(d, n, ids, depth + 1)),
-        _ => false,
-    }
 }
 
 /// Redact `areas` (0-based page, page-space rectangles) with a `fill` colour box over each.
